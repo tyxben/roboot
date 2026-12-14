@@ -27,7 +27,7 @@ import os
 import secrets
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse, urlunparse, urlencode, parse_qsl
+from urllib.parse import urlparse, urlsplit, urlunparse, urlencode, parse_qsl
 
 from fastapi import Header, HTTPException, Request, WebSocket, status
 
@@ -175,6 +175,39 @@ async def require_lan_token(
         )
 
 
+def _is_allowed_ws_origin(ws: WebSocket) -> bool:
+    """Validate browser Origin header on WebSocket upgrades to stop CSWSH.
+
+    Non-browser clients (CLI, tests) omit Origin and are allowed; browsers
+    always send Origin on cross-site WS upgrades. When present, its host must
+    match either the request's Host header or a loopback host (when the
+    connection itself is loopback).
+    """
+    headers = getattr(ws, "headers", None) or {}
+    origin = headers.get("origin") or headers.get("Origin")
+    if not origin:
+        return True
+    try:
+        parsed = urlsplit(origin)
+        origin_host = (parsed.hostname or "").lower()
+    except Exception:
+        return False
+    if not origin_host:
+        return False
+
+    req_host_raw = headers.get("host") or headers.get("Host") or ""
+    req_host = req_host_raw.split(":", 1)[0].strip("[]").lower()
+    if req_host and origin_host == req_host:
+        return True
+
+    client = ws.client
+    if client is not None and client.host in _LOOPBACK_HOSTS:
+        if origin_host in {"localhost", "127.0.0.1", "::1"}:
+            return True
+
+    return False
+
+
 async def require_lan_token_ws(ws: WebSocket) -> str:
     """WebSocket equivalent of ``require_lan_token``.
 
@@ -185,21 +218,25 @@ async def require_lan_token_ws(ws: WebSocket) -> str:
     endpoint coroutine exits cleanly.
 
     Loopback bypass: connections from 127.0.0.1 or ::1 skip the token
-    check and return ``""`` so the caller can ``ws.accept()`` with no
-    subprotocol. See ``_LOOPBACK_HOSTS`` for rationale.
+    check (still enforcing Origin anti-CSWSH checks). If a loopback browser
+    still sends ``bearer.<token>``, we echo it back so RFC 6455 handshakes
+    do not fail.
     """
     from fastapi import WebSocketDisconnect
 
+    if not _is_allowed_ws_origin(ws):
+        await ws.close(code=4403)
+        raise WebSocketDisconnect(code=4403)
+
+    token = _extract_bearer_from_subprotocol(ws)
+    subprotocol: Optional[str] = f"bearer.{token}" if token is not None else None
+
     client = ws.client
     if client is not None and client.host in _LOOPBACK_HOSTS:
-        return ""
+        return subprotocol or ""
 
     expected = load_or_generate_token()
-    token = _extract_bearer_from_subprotocol(ws)
-    subprotocol: Optional[str] = None
-    if token is not None:
-        subprotocol = f"bearer.{token}"
-    else:
+    if token is None:
         # Fallback — query string. Not recommended (uvicorn logs it) but
         # unavoidable for older clients or tooling that can't set
         # subprotocols.

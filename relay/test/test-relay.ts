@@ -257,12 +257,20 @@ async function testWrongTokenRejected(): Promise<void> {
   const daemon = await connectWs(`/ws/daemon/${sessionId}?token=${daemonToken}`);
   await sleep(200);
 
-  // Client tries with a different token -> should be rejected (403)
+  // Client tries with a different same-length token -> should be rejected (403)
   try {
     await connectWs(`/ws/client/${sessionId}?token=${wrongToken}`);
     assert(false, "Client with wrong token should have been rejected");
   } catch {
     assert(true, "Client with wrong token rejected");
+  }
+
+  // Regression guard for timingSafeEqual length bug: wrong-length token MUST be rejected (403)
+  try {
+    await connectWs(`/ws/client/${sessionId}?token=x`);
+    assert(false, "Client with wrong-length token should have been rejected");
+  } catch {
+    assert(true, "Client with wrong-length token rejected");
   }
 
   daemon.close();

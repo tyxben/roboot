@@ -239,7 +239,7 @@ async def test_gate_write_file_is_gated(monkeypatch, _isolate_paths):
     assert len(files) == 1
     record = json.loads(files[0].read_text())
     assert record["tool"] == "write_file"
-    assert record["args_summary"] == "/tmp/note.txt"
+    assert "/tmp/note.txt" in record["args_summary"]
 
 
 async def test_gate_write_file_allowlisted(monkeypatch, _isolate_paths):
@@ -989,7 +989,7 @@ def test_create_claude_session_primary_text():
         tool_guard._primary_text(
             "create_claude_session", {"directory": "/p", "initial_prompt": "go"}
         )
-        == "go"
+        == "dir=/p | prompt=go"
     )
     assert (
         tool_guard._primary_text("create_claude_session", {"directory": "/p"}) == "/p"

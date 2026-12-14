@@ -1,74 +1,77 @@
 // Service Worker for Roboot PWA
-// Provides offline support and fast loading
+// Network-first for HTML (never traps users on stale UI after upgrades)
+// and never caches URLs containing auth tokens or private captures.
 
-const CACHE_NAME = 'roboot-v1';
+const CACHE_NAME = 'roboot-v2';
 const STATIC_CACHE = [
-  '/',
-  '/static/console.html',
   '/static/manifest.json',
 ];
 
-// Install event - cache static assets
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(STATIC_CACHE);
-    })
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_CACHE))
   );
-  // Activate immediately
   self.skipWaiting();
 });
 
-// Activate event - clean up old caches
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
+    caches.keys().then((cacheNames) =>
+      Promise.all(
         cacheNames
           .filter((name) => name !== CACHE_NAME)
           .map((name) => caches.delete(name))
-      );
-    })
+      )
+    )
   );
-  // Take control immediately
   self.clients.claim();
 });
 
-// Fetch event - serve from cache, fallback to network
 self.addEventListener('fetch', (event) => {
   const { request } = event;
+  const url = new URL(request.url);
 
-  // Skip WebSocket and API requests - always go to network
+  // Never intercept WebSockets, API calls, non-GET, tokenized URLs, or private captures.
   if (
-    request.url.includes('/ws') ||
-    request.url.includes('/api/') ||
-    request.method !== 'GET'
+    request.method !== 'GET' ||
+    url.pathname.startsWith('/ws') ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/static/captures/') ||
+    url.searchParams.has('token')
   ) {
     return;
   }
 
+  // Network-first for HTML / root so upgrades always serve fresh UI immediately.
+  if (
+    url.pathname === '/' ||
+    url.pathname.endsWith('.html') ||
+    request.mode === 'navigate'
+  ) {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.status === 200 && response.type === 'basic') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Cache-first for static immutable assets (icons, manifest, ansi_up.js).
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
-      // Return cached response if available
-      if (cachedResponse) {
-        return cachedResponse;
-      }
-
-      // Otherwise fetch from network
+      if (cachedResponse) return cachedResponse;
       return fetch(request).then((response) => {
-        // Don't cache if not successful
-        if (!response || response.status !== 200 || response.type === 'error') {
+        if (!response || response.status !== 200 || response.type !== 'basic') {
           return response;
         }
-
-        // Clone the response
-        const responseToCache = response.clone();
-
-        // Add to cache for future use
-        caches.open(CACHE_NAME).then((cache) => {
-          cache.put(request, responseToCache);
-        });
-
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         return response;
       });
     })

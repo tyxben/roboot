@@ -711,10 +711,18 @@ body {
 
 <script>
 var RELAY_WS_URL = "__RELAY_WS_URL__";
+// Strip ?token= from the visible URL bar immediately (preserve #fp= fragment)
+// so the pairing secret doesn't linger in browser history or screenshots.
+try {
+  if (window.location.search && window.location.search.indexOf('token=') !== -1) {
+    window.history.replaceState(null, '', window.location.pathname + window.location.hash);
+  }
+} catch (_) {}
 var ws = null;
 var thinkingEl = null;
 var streamBubble = null;
 var streamText = '';
+var streamSpokenFired = false;
 var renderTimer = null;
 var connected = false;
 var reconnectDelay = 1000;
@@ -983,12 +991,28 @@ function setConnStatus(text, online) {
   }
 }
 
-// === Markdown ===
+// === Markdown (XSS-safe: escape raw HTML before applying formatting) ===
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderMD(t) {
+  t = escapeHtml(t);
   t = t.replace(/\`\`\`(\\w*)\\n([\\s\\S]*?)\`\`\`/g, '<pre><code>$2</code></pre>');
   t = t.replace(/\`([^\`]+)\`/g, '<code>$1</code>');
   t = t.replace(/\\*\\*(.+?)\\*\\*/g, '<strong>$1</strong>');
-  t = t.replace(/!\\[([^\\]]*)\\]\\(([^)]+)\\)/g, '<img src="$2" alt="$1" style="max-width:100%;border-radius:8px;margin:8px 0;">');
+  t = t.replace(/!\\[([^\\]]*)\\]\\(([^)]+)\\)/g, function(_m, alt, rawSrc) {
+    var src = rawSrc.replace(/&amp;/g, '&').trim();
+    if (!/^(\\/static\\/|\\/api\\/|https?:\\/\\/)/i.test(src)) {
+      return '[' + alt + ']';
+    }
+    return '<img src="' + escapeHtml(src) + '" alt="' + alt + '" style="max-width:100%;border-radius:8px;margin:8px 0;">';
+  });
   t = t.replace(/\\n/g, '<br>');
   return t;
 }
@@ -1054,7 +1078,12 @@ function connectWS() {
     reconnectDelay = 1000;
     setConnStatus('Securing...', false);
     // Queue the app-level hello/session-load until the key is derived.
-    secureSend({ type: 'client_hello' });
+    var helloPayload = { type: 'client_hello' };
+    try {
+      var prevHid = sessionStorage.getItem('roboot_relay_history_id');
+      if (prevHid) helloPayload.resume_session_id = prevHid;
+    } catch (_) {}
+    secureSend(helloPayload);
     // Lazy session list: only fetch if the sidebar is actually visible
     // (desktop always, mobile only after toggleSidebar has opened it once).
     // sessionsWanted persists across reconnects so the daemon re-subscribes.
@@ -1148,6 +1177,15 @@ function connectWS() {
         document.getElementById('chat-messages').appendChild(streamBubble);
       }
       scheduleRender();
+      // Incremental streaming TTS: fire as soon as the first '> ...' spoken
+      // line closes instead of waiting for the entire 'done' frame.
+      if (jarvisMode && !streamSpokenFired) {
+        var sm = streamText.match(/^> ([^\\n]+)\\n/m);
+        if (sm && sm[1] && sm[1].trim()) {
+          streamSpokenFired = true;
+          queueSpeak('> ' + sm[1].trim());
+        }
+      }
 
     } else if (data.type === 'tool_start') {
       removeThinking();
@@ -1169,8 +1207,9 @@ function connectWS() {
       updateSendBtn();
       removeThinking();
       if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+      var finalText = data.content || streamText;
       if (streamBubble) {
-        streamBubble.innerHTML = renderMD(data.content || streamText);
+        streamBubble.innerHTML = renderMD(finalText);
         if (data.tools_used > 0) {
           var b = document.createElement('div');
           b.className = 'tools-badge';
@@ -1178,27 +1217,34 @@ function connectWS() {
           streamBubble.appendChild(b);
         }
         document.getElementById('chat-messages').scrollTop = 999999;
+      } else if (finalText) {
+        addChatMsg('bot', finalText, data.tools_used);
       }
-      // JARVIS: speak the response
-      if (jarvisMode && (data.content || streamText)) {
-        queueSpeak(data.content || streamText);
+      // JARVIS: speak on done ONLY if incremental streaming TTS didn't already fire
+      if (jarvisMode && !streamSpokenFired && finalText) {
+        queueSpeak(finalText);
       }
-      // Update sessions list if included (after tool calls). Skip this
-      // piggyback until the user has actually opened the sidebar at least
-      // once — otherwise mobile pays the render + state cost for a list it
-      // never sees, and we'd defeat the lazy-load gate in ws.onopen.
       if (sessionsWanted && data.sessions && data.sessions.length > 0) {
         sessions = data.sessions;
         renderSessionList();
       }
       streamBubble = null;
       streamText = '';
+      streamSpokenFired = false;
 
     } else if (data.type === 'response') {
-      chatPending = false;
-      updateSendBtn();
-      removeThinking();
+      if (data.history_session_id) {
+        try { sessionStorage.setItem('roboot_relay_history_id', data.history_session_id); } catch (_) {}
+      }
+      if (data.kind !== 'briefing') {
+        chatPending = false;
+        updateSendBtn();
+        removeThinking();
+      }
       addChatMsg('bot', data.content, data.tools_used);
+      if (jarvisMode && data.kind === 'briefing' && data.content) {
+        queueSpeak(data.content);
+      }
 
     } else if (data.type === 'error') {
       chatPending = false;
@@ -1322,7 +1368,7 @@ function stopHeartbeat() {
   if (_hbWatchdog) { clearInterval(_hbWatchdog); _hbWatchdog = null; }
 }
 
-// === Revoked screen ===
+// === Revoked screen (XSS-safe: untrusted relay 'reason' rendered via escapeHtml) ===
 function showRevokedScreen(reason) {
   var body = document.body;
   body.innerHTML = ''
@@ -1333,7 +1379,7 @@ function showRevokedScreen(reason) {
     + '<h1 style="font-size:20px;font-weight:600;margin-bottom:10px;">访问已撤销</h1>'
     + '<p style="color:var(--text-dim);font-size:14px;max-width:320px;line-height:1.5;">'
     + '主机已撤销此配对链接。请向机主获取新的配对二维码。</p>'
-    + '<p style="color:var(--text-dim);font-size:11px;margin-top:20px;">reason: ' + reason + '</p>'
+    + '<p style="color:var(--text-dim);font-size:11px;margin-top:20px;">reason: ' + escapeHtml(reason) + '</p>'
     + '</div>';
 }
 
@@ -1342,6 +1388,7 @@ function chatSend() {
   var text = inp.value.trim();
   if (!text || !ws || ws.readyState !== 1) return;
   addChatMsg('user', text);
+  streamSpokenFired = false;
   secureSend({ type: 'chat', content: text });
   inp.value = ''; inp.style.height = 'auto';
   chatPending = true;
@@ -1427,13 +1474,23 @@ function loadSessions() {
 
 function renderSessionList() {
   var el = document.getElementById('session-list');
-  el.innerHTML = sessions.map(function(s) {
+  el.textContent = '';
+  sessions.forEach(function(s) {
     var active = currentId === s.id;
-    var label = s.project || s.name || s.id.substring(0,8);
-    return '<div class="session-item' + (active ? ' active' : '') + '" onclick="selectSession(\\'' + s.id + '\\')">'
-      + '<span class="dot" id="dot-' + s.id.replace(/[^a-zA-Z0-9]/g,'') + '"></span>'
-      + '<span class="label">' + label + '</span></div>';
-  }).join('');
+    var label = s.project || s.name || String(s.id || '').substring(0, 8);
+    var item = document.createElement('div');
+    item.className = 'session-item' + (active ? ' active' : '');
+    item.addEventListener('click', function() { selectSession(s.id); });
+    var dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.id = 'dot-' + String(s.id || '').replace(/[^a-zA-Z0-9]/g, '');
+    var lbl = document.createElement('span');
+    lbl.className = 'label';
+    lbl.textContent = label;
+    item.appendChild(dot);
+    item.appendChild(lbl);
+    el.appendChild(item);
+  });
   document.getElementById('session-count').textContent = sessions.length + ' sessions';
 }
 
@@ -1738,12 +1795,15 @@ function queueSpeak(rawText) {
 function handleTtsAudio(data) {
   var reqId = data.req_id;
   var pending = ttsPendingFallback[reqId];
-  if (pending) {
-    clearTimeout(pending.timer);
-    delete ttsPendingFallback[reqId];
+  if (!pending) {
+    // Fallback timer already fired and spoke via speechSynthesis — discard late
+    // server audio to avoid overlapping dual voices.
+    return;
   }
+  clearTimeout(pending.timer);
+  delete ttsPendingFallback[reqId];
   if (data.error || !data.mp3_b64) {
-    if (pending) speakLocalFallback(pending.spoken);
+    speakLocalFallback(pending.spoken);
     return;
   }
   try {

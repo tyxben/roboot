@@ -9,8 +9,11 @@ was learned.
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import arcana
@@ -19,6 +22,7 @@ from soul_review import Decision, review_write, review_write_sync
 
 SOUL_PATH = Path(__file__).parent.parent / "soul.md"
 SOUL_HISTORY_DIR = Path(__file__).parent.parent / ".soul" / "history"
+_SOUL_WRITE_LOCK = threading.Lock()
 
 
 def _read_soul() -> str:
@@ -30,13 +34,17 @@ def _read_soul() -> str:
 def _write_soul(content: str):
     # Snapshot the prior state so clobbered bullets aren't lost forever.
     # Skip if no prior file (first write) or if content is unchanged.
-    if SOUL_PATH.exists():
-        prior = SOUL_PATH.read_text()
-        if prior != content:
-            SOUL_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-            ts = time.strftime("%Y%m%d-%H%M%S")
-            (SOUL_HISTORY_DIR / f"{ts}.md").write_text(prior)
-    SOUL_PATH.write_text(content)
+    with _SOUL_WRITE_LOCK:
+        if SOUL_PATH.exists():
+            prior = SOUL_PATH.read_text()
+            if prior != content:
+                SOUL_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+                ts = time.strftime("%Y%m%d-%H%M%S")
+                suffix = uuid.uuid4().hex[:4]
+                (SOUL_HISTORY_DIR / f"{ts}-{suffix}.md").write_text(prior)
+        tmp = SOUL_PATH.with_suffix(".md.tmp")
+        tmp.write_text(content)
+        tmp.replace(SOUL_PATH)
 
 
 _WRITE_OK = {Decision.AUTO, Decision.APPROVED, Decision.LOGGED}
@@ -103,17 +111,20 @@ def _extract_field(content: str, field: str) -> str:
 
 
 def _replace_section(content: str, heading: str, new_body: str) -> str:
-    """Replace the body of a ## section."""
+    """Replace the body of a ## section (safe against backslashes in new_body)."""
     pattern = rf"(## {re.escape(heading)}\s*\n).*?(?=\n## |\Z)"
-    replacement = rf"\g<1>\n{new_body}\n"
-    result = re.sub(pattern, replacement, content, flags=re.DOTALL)
-    return result
+    return re.sub(
+        pattern,
+        lambda m: f"{m.group(1)}\n{new_body}\n",
+        content,
+        flags=re.DOTALL,
+    )
 
 
 def _replace_field(content: str, field: str, value: str) -> str:
-    """Replace a **Field**: value line."""
+    """Replace a **Field**: value line (safe against backslashes in value)."""
     pattern = rf"(\*\*{re.escape(field)}\*\*:\s*).+"
-    return re.sub(pattern, rf"\g<1>{value}", content)
+    return re.sub(pattern, lambda m: f"{m.group(1)}{value}", content)
 
 
 _CHANNEL_LABELS = {
@@ -145,7 +156,13 @@ def build_personality(
     style = _extract_section(soul, "Speaking Style")
     about_user = _extract_section(soul, "About User")
     notes = _extract_section(soul, "Notes")
+    self_feedback = _extract_section(soul, SELF_FEEDBACK_HEADING)
 
+    # Order sections from most-static to most-dynamic to maximize LLM
+    # Prefix Caching hit rates (DeepSeek / Claude / GLM):
+    #   1. Stable identity, formatting rules, capabilities, principles
+    #   2. Slowly-changing memory (About User, Notes, Self-Feedback)
+    #   3. Ephemeral per-session context (Channel, Active Claude Code sessions)
     parts = [f"你叫 {name}，是用户的私人 AI 助手，运行在用户的 Mac 上。"]
 
     if personality:
@@ -190,20 +207,18 @@ def build_personality(
 - 简单问题只需要 > 行就够，不需要额外内容
 - 像跟朋友说话，不像在做报告""")
 
-    if about_user and about_user != "（通过对话自然积累）":
-        parts.append(f"\n## 你对用户的了解\n{about_user}")
-
-    if notes and notes != "（自己的想法和记录）":
-        parts.append(f"\n## 你的笔记\n{notes}")
-
     parts.append("""
 ## 能力
 - shell: 执行终端命令
 - list_sessions / read_session / send_to_session / create_claude_session: 管理 iTerm2 会话
-- look: 摄像头  |  screenshot: 截屏
-- update_self: 改自己的名字、性格、语音、说话风格
-- remember_user: 记住关于用户的事
-- add_note: 给自己写笔记
+- read_file / write_file / edit_file: 读写与局部编辑本机文件
+- web_fetch / web_search: 抓取网页与联网搜索
+- schedule_reminder / list_reminders / cancel_reminder: 定时/周期提醒
+- add_todo / list_todos / complete_todo / cancel_todo: 待办清单
+- search_chat: 全文检索历史聊天记录
+- look / screenshot / enroll_face / list_faces / forget_face: 摄像头、截屏与人脸识别
+- update_self / remember_user / add_note: 自我演化、用户记忆与笔记
+- 已接入的 MCP 外部工具（如有）：按各自工具说明调用
 
 ## 原则
 - 不朗读代码和长列表
@@ -211,7 +226,19 @@ def build_personality(
 - 用户让你做事直接调工具——每次用户明确发出动作请求（删文件、跑命令、查状态等），必须真调工具去做。**不要凭对话历史里你自己之前说过"已经做过了"就跳过**：你的过往回复可能是错的，用户重发请求就当成新的请求处理
 - 你可以也应该主动修改自己——用户让你改名就改，觉得自己哪里需要调整就调""")
 
-    # Current-context block: channel + (optional) sessions summary.
+    if about_user and about_user != "（通过对话自然积累）":
+        parts.append(f"\n## 你对用户的了解\n{about_user}")
+
+    if notes and notes != "（自己的想法和记录）":
+        parts.append(f"\n## 你的笔记\n{notes}")
+
+    if self_feedback:
+        fb_lines = [ln for ln in self_feedback.splitlines() if ln.strip()]
+        if fb_lines:
+            recent_fb = "\n".join(fb_lines[-15:])
+            parts.append(f"\n## 自我反馈（近期改进点）\n{recent_fb}")
+
+    # Current-context block: channel + (optional) sessions summary (most dynamic, kept last).
     channel_label = _CHANNEL_LABELS.get(channel, channel or "unknown")
     ctx_lines = ["\n## Current context", f"- Channel: {channel_label}"]
     if sessions_summary and sessions_summary.strip():
@@ -298,8 +325,8 @@ async def update_self(field: str, value: str) -> str:
 
     if field.lower() == "name":
         soul = _replace_field(soul, "Name", value)
-        # Also update the title
-        soul = re.sub(r"^# .+", f"# {value}", soul)
+        # Also update the title (lambda avoids backslash interpolation)
+        soul = re.sub(r"^# .+", lambda _m: f"# {value}", soul)
     elif field.lower() == "voice":
         soul = _replace_field(soul, "Voice", value)
     elif field.lower() == "personality":
@@ -335,6 +362,7 @@ async def _remember_user_body(fact: str, *, automated: bool) -> str:
 @arcana.tool(
     when_to_use="当你从对话中了解到用户的新信息时。比如名字、职业、偏好、习惯、项目信息等。主动使用。",
     what_to_expect="信息已记录到 soul.md",
+    side_effect="write",
 )
 async def remember_user(fact: str) -> str:
     """记住关于用户的一个事实。"""
@@ -429,6 +457,7 @@ def append_self_feedback(line: str) -> None:
 @arcana.tool(
     when_to_use="当你想给自己写笔记、记录发现、或者想在以后的对话中记住某件事时。",
     what_to_expect="笔记已记录",
+    side_effect="write",
 )
 async def add_note(note: str) -> str:
     """给自己写一条笔记。"""

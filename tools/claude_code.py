@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-import subprocess
-
 import arcana
 
 from iterm_bridge import bridge
 
 
 async def _find_session(project_name: str):
-    """Find a session by fuzzy matching project name. Returns (SessionInfo, session_id) or None."""
+    """Find a session by fuzzy matching project name. Returns SessionInfo or None."""
+    needle = (project_name or "").strip().lower()
+    if not needle:
+        return None
     sessions = await bridge.list_sessions()
     for s in sessions:
-        if project_name.lower() in (s.project + s.name + s.cwd).lower():
+        if needle in (s.project + s.name + s.cwd).lower():
             return s
     return None
 

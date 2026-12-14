@@ -24,29 +24,59 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
-/** Simple in-memory rate limiter: IP -> list of timestamps (pruned per check). */
-const rateLimitMap = new Map<string, number[]>();
+/** Security headers for the pairing HTML page (prevent clickjacking / referrer token leaks). */
+const PAIR_PAGE_SECURITY_HEADERS: Record<string, string> = {
+  "Content-Type": "text/html;charset=UTF-8",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+  "Content-Security-Policy":
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'",
+};
+
+/** Simple in-memory rate limiter: IP -> Map<sessionId, timestamp> (pruned per check). */
+const rateLimitMap = new Map<string, Map<string, number>>();
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const RATE_LIMIT_MAX_SESSIONS = 10;
+const RATE_LIMIT_MAX_KEYS = 1000;
 
-function isRateLimited(ip: string): boolean {
+function isRateLimited(ip: string, sessionId: string): boolean {
   const now = Date.now();
-  let timestamps = rateLimitMap.get(ip);
-  if (!timestamps) {
-    timestamps = [];
-    rateLimitMap.set(ip, timestamps);
-  }
-  // Prune expired entries
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
-  const pruned = timestamps.filter((t) => t > cutoff);
-  rateLimitMap.set(ip, pruned);
-  return pruned.length >= RATE_LIMIT_MAX_SESSIONS;
+
+  // Periodic eviction to prevent unbounded isolate memory growth.
+  if (rateLimitMap.size > RATE_LIMIT_MAX_KEYS) {
+    for (const [k, sessions] of rateLimitMap.entries()) {
+      for (const [sid, ts] of sessions.entries()) {
+        if (ts <= cutoff) sessions.delete(sid);
+      }
+      if (sessions.size === 0) rateLimitMap.delete(k);
+    }
+  }
+
+  let sessions = rateLimitMap.get(ip);
+  if (!sessions) {
+    sessions = new Map<string, number>();
+    rateLimitMap.set(ip, sessions);
+  }
+  for (const [sid, ts] of sessions.entries()) {
+    if (ts <= cutoff) sessions.delete(sid);
+  }
+  // Reconnecting to an already-recorded sessionId does not consume a new slot.
+  if (sessions.has(sessionId)) {
+    return false;
+  }
+  return sessions.size >= RATE_LIMIT_MAX_SESSIONS;
 }
 
-function recordSession(ip: string): void {
-  const timestamps = rateLimitMap.get(ip) ?? [];
-  timestamps.push(Date.now());
-  rateLimitMap.set(ip, timestamps);
+function recordSession(ip: string, sessionId: string): void {
+  let sessions = rateLimitMap.get(ip);
+  if (!sessions) {
+    sessions = new Map<string, number>();
+    rateLimitMap.set(ip, sessions);
+  }
+  sessions.set(sessionId, Date.now());
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -112,7 +142,7 @@ export default {
       const host = url.host;
       const protocol = url.protocol === "https:" ? "wss" : "ws";
       return new Response(renderPairPage(sessionId, host, protocol, token), {
-        headers: { "Content-Type": "text/html;charset=UTF-8", ...CORS_HEADERS },
+        headers: PAIR_PAGE_SECURITY_HEADERS,
       });
     }
 
@@ -127,10 +157,10 @@ export default {
         return jsonResponse({ error: "Expected WebSocket upgrade" }, 426);
       }
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-      if (isRateLimited(ip)) {
+      if (isRateLimited(ip, sessionId)) {
         return jsonResponse({ error: "Rate limit exceeded: max 10 sessions per hour" }, 429);
       }
-      recordSession(ip);
+      recordSession(ip, sessionId);
 
       const token = url.searchParams.get("token");
       if (!token || token.length < 32) {

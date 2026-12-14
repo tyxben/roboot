@@ -56,6 +56,8 @@ const CLIENT_TAG_PREFIX = "client:";
  * HEARTBEAT_STALE_MS, it treats the connection as dead and closes.
  */
 const HEARTBEAT_STALE_MS = 90 * 1000;
+/** Interval for periodic zombie WebSocket sweeps while a session is active. */
+const ZOMBIE_SWEEP_INTERVAL_MS = 60 * 1000;
 /** Close code used when revoking all remote access. */
 const REVOKE_CLOSE_CODE = 4001;
 
@@ -64,13 +66,12 @@ const REVOKE_CLOSE_CODE = 4001;
  * Uses XOR accumulation so execution time is independent of where strings differ.
  */
 function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) {
-    // Still do a dummy comparison to avoid leaking length difference via timing
-    b = a;
-  }
   let mismatch = a.length ^ b.length; // non-zero if lengths differ
+  // Always iterate over a.length; use dummy self-compare when lengths differ
+  // while preserving the non-zero length mismatch bit above.
+  const cmp = a.length === b.length ? b : a;
   for (let i = 0; i < a.length; i++) {
-    mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    mismatch |= a.charCodeAt(i) ^ cmp.charCodeAt(i);
   }
   return mismatch === 0;
 }
@@ -189,6 +190,11 @@ export class RelaySession implements DurableObject {
 
     const clientId = crypto.randomUUID();
     this.state.acceptWebSocket(serverSide, [`${CLIENT_TAG_PREFIX}${clientId}`]);
+    try {
+      serverSide.serializeAttachment({ lastSeenAt: Date.now() });
+    } catch {
+      // ignore if unsupported in runtime
+    }
     await this.touchActivity();
 
     return new Response(null, { status: 101, webSocket: clientSide });
@@ -199,26 +205,36 @@ export class RelaySession implements DurableObject {
   // ---------------------------------------------------------------------------
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    await this.touchActivity();
-
     const isDaemon = this.isDaemonSocket(ws);
     const msgData = typeof message === "string" ? message : new TextDecoder().decode(message);
 
-    // Track last-seen per connection for heartbeat-based zombie detection.
-    // Uses the serialized attachment slot so it survives hibernation.
-    try {
-      ws.serializeAttachment({ lastSeenAt: Date.now() });
-    } catch {
-      // serializeAttachment may be unavailable in some runtimes; ignore.
-    }
-
     // --- Intercept control messages (heartbeat + revoke) before forwarding ---
     // These are plaintext by design so the relay can route them without keys.
-    let parsed: { type?: string; ts?: number } | null = null;
+    let parsed: { type?: string; ts?: number; client_id?: string } | null = null;
     try {
       parsed = JSON.parse(msgData);
     } catch {
       parsed = null;
+    }
+
+    // Track last-seen (and bound E2EE client_id for targeted routing / cleanup).
+    let prevAttach: { lastSeenAt?: number; e2eeClientId?: string } | null = null;
+    try {
+      prevAttach = ws.deserializeAttachment() as { lastSeenAt?: number; e2eeClientId?: string } | null;
+    } catch {
+      prevAttach = null;
+    }
+    const e2eeClientId =
+      !isDaemon && parsed && typeof parsed.client_id === "string" && parsed.client_id
+        ? parsed.client_id
+        : prevAttach?.e2eeClientId;
+    try {
+      ws.serializeAttachment({
+        lastSeenAt: Date.now(),
+        ...(e2eeClientId ? { e2eeClientId } : {}),
+      });
+    } catch {
+      // serializeAttachment may be unavailable in some runtimes; ignore.
     }
 
     if (parsed && typeof parsed.type === "string") {
@@ -229,6 +245,12 @@ export class RelaySession implements DurableObject {
         } catch {
           // connection closed; ignore
         }
+        // Opportunistically sweep dead peers on daemon pings so zombies cannot
+        // occupy MAX_CLIENTS slots while the daemon keeps the session alive.
+        if (isDaemon) {
+          this.sweepZombies();
+        }
+        await this.ensureSweepAlarm();
         return;
       }
       // Ignore stray pongs (shouldn't forward either).
@@ -242,6 +264,8 @@ export class RelaySession implements DurableObject {
       }
     }
 
+    await this.touchActivity();
+
     // Relay only forwards whitelisted message types — application traffic
     // must travel as `encrypted` envelopes. Silently dropping keeps the DO
     // simple and prevents plaintext leakage bugs upstream.
@@ -250,8 +274,14 @@ export class RelaySession implements DurableObject {
     }
 
     if (isDaemon) {
-      // Daemon -> broadcast to all clients
-      this.broadcastToClients(msgData);
+      // Prefer targeted delivery by E2EE client_id so other clients don't see
+      // ciphertext traffic / metadata for a peer; fall back to broadcast if no
+      // matching client attachment is known yet.
+      if (parsed && typeof parsed.client_id === "string" && parsed.client_id) {
+        this.routeToClientOrBroadcast(parsed.client_id, msgData);
+      } else {
+        this.broadcastToClients(msgData);
+      }
     } else {
       // Client -> forward to daemon
       this.forwardToDaemon(msgData);
@@ -282,20 +312,23 @@ export class RelaySession implements DurableObject {
       // Clean up stored token and cancel alarm
       await this.state.storage.delete(TOKEN_KEY);
       await this.state.storage.deleteAlarm();
+    } else {
+      this.notifyDaemonClientDisconnect(ws);
     }
-    // If a client disconnects, nothing special to do -
-    // the hibernation API automatically removes it from getWebSockets().
   }
 
   async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
     const isDaemon = this.isDaemonSocket(ws);
     if (isDaemon) {
       this.disconnectAllClients(1011, "Daemon error");
+      await this.state.storage.delete(TOKEN_KEY);
       await this.state.storage.deleteAlarm();
+    } else {
+      this.notifyDaemonClientDisconnect(ws);
     }
   }
 
-  /** Called when the inactivity alarm fires. */
+  /** Called when the periodic sweep / inactivity alarm fires. */
   async alarm(): Promise<void> {
     // Always sweep zombie sockets first.
     this.sweepZombies();
@@ -314,9 +347,11 @@ export class RelaySession implements DurableObject {
         }
       }
       this.disconnectAllClients(4000, "Session timed out");
-    } else {
-      // Not yet expired, re-arm alarm for remaining time
-      await this.state.storage.setAlarm(Date.now() + (SESSION_TIMEOUT_MS - elapsed));
+      await this.state.storage.delete(TOKEN_KEY);
+    } else if (this.state.getWebSockets().length > 0) {
+      // Re-arm for the earlier of the next zombie sweep or session inactivity expiry.
+      const nextDelay = Math.min(ZOMBIE_SWEEP_INTERVAL_MS, SESSION_TIMEOUT_MS - elapsed);
+      await this.state.storage.setAlarm(Date.now() + Math.max(1000, nextDelay));
     }
   }
 
@@ -336,6 +371,40 @@ export class RelaySession implements DurableObject {
       const tags = this.state.getTags(ws);
       return tags.some((t) => t.startsWith(CLIENT_TAG_PREFIX));
     });
+  }
+
+  private routeToClientOrBroadcast(clientId: string, message: string): void {
+    const clients = this.getClientWebSockets();
+    let matched = false;
+    for (const client of clients) {
+      try {
+        const attach = client.deserializeAttachment() as { e2eeClientId?: string } | null;
+        if (attach?.e2eeClientId === clientId) {
+          client.send(message);
+          matched = true;
+        }
+      } catch {
+        // ignore attachment/send errors
+      }
+    }
+    if (!matched) {
+      this.broadcastToClients(message);
+    }
+  }
+
+  private notifyDaemonClientDisconnect(ws: WebSocket): void {
+    let e2eeClientId: string | undefined;
+    try {
+      const attach = ws.deserializeAttachment() as { e2eeClientId?: string } | null;
+      e2eeClientId = attach?.e2eeClientId;
+    } catch {
+      e2eeClientId = undefined;
+    }
+    if (e2eeClientId) {
+      this.forwardToDaemon(
+        JSON.stringify({ type: "client_disconnect", client_id: e2eeClientId })
+      );
+    }
   }
 
   private broadcastToClients(message: string): void {
@@ -421,11 +490,20 @@ export class RelaySession implements DurableObject {
     }
   }
 
+  private async ensureSweepAlarm(): Promise<void> {
+    const now = Date.now();
+    const existing = await this.state.storage.getAlarm();
+    const target = now + ZOMBIE_SWEEP_INTERVAL_MS;
+    if (existing === null || existing > target) {
+      await this.state.storage.setAlarm(target);
+    }
+  }
+
   private async touchActivity(): Promise<void> {
     const now = Date.now();
     await this.state.storage.put("lastActivity", now);
-    // Re-arm the inactivity alarm
-    await this.state.storage.setAlarm(now + SESSION_TIMEOUT_MS);
+    // Keep periodic zombie sweep active rather than pushing the alarm out by 1h.
+    await this.ensureSweepAlarm();
   }
 
   private async getSessionInfo(): Promise<SessionState> {

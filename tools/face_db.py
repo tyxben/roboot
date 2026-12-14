@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -48,21 +50,45 @@ def _save_db(db: dict):
     DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=2))
 
 
+def _safe_photo_stem(name: str) -> str:
+    """Derive a traversal- and glob-safe filename stem for a person's name.
+
+    Preserves readable characters when safe while hashing any untrusted or
+    special characters so `../`, `*`, `?`, or prefix collisions (`bob` vs
+    `bob_jr`) can never write outside PHOTO_DIR or delete another person's files.
+    """
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+    cleaned = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_-]+", "_", name).strip("_")[:32]
+    return f"{cleaned or 'face'}_{digest}"
+
+
 def enroll(name: str, encoding: np.ndarray, photo_bytes: bytes | None = None) -> int:
     """Add a face encoding for a person. Returns total encodings for this person."""
     db = _load_db()
 
     if name not in db:
-        db[name] = {"encodings": [], "enrolled_at": time.time(), "photo_count": 0}
+        db[name] = {
+            "encodings": [],
+            "enrolled_at": time.time(),
+            "photo_count": 0,
+            "photos": [],
+        }
 
     db[name]["encodings"].append(encoding.tolist())
     db[name]["photo_count"] = len(db[name]["encodings"])
 
-    # Save a reference photo
+    # Save a reference photo safely under PHOTO_DIR
     if photo_bytes:
         _ensure_dirs()
         idx = db[name]["photo_count"]
-        (PHOTO_DIR / f"{name}_{idx}.jpg").write_bytes(photo_bytes)
+        filename = f"{_safe_photo_stem(name)}_{idx}.jpg"
+        target = (PHOTO_DIR / filename).resolve()
+        if target.parent != PHOTO_DIR.resolve():
+            raise ValueError("Invalid photo path")
+        target.write_bytes(photo_bytes)
+        photos = db[name].setdefault("photos", [])
+        if filename not in photos:
+            photos.append(filename)
 
     _save_db(db)
     return db[name]["photo_count"]
@@ -108,9 +134,25 @@ def forget(name: str) -> bool:
     db = _load_db()
     if name not in db:
         return False
-    del db[name]
+    entry = db.pop(name)
     _save_db(db)
-    # Clean up photos
-    for p in PHOTO_DIR.glob(f"{name}_*"):
-        p.unlink(missing_ok=True)
+    # Clean up recorded photos safely without glob injection or prefix collision.
+    photo_root = PHOTO_DIR.resolve()
+    recorded = entry.get("photos") if isinstance(entry, dict) else None
+    if isinstance(recorded, list) and recorded:
+        for fname in recorded:
+            if not isinstance(fname, str) or "/" in fname or "\\" in fname:
+                continue
+            target = (PHOTO_DIR / fname).resolve()
+            if target.parent == photo_root:
+                target.unlink(missing_ok=True)
+    # Also clean up hashed-stem photos and exact legacy `{name}_<digits>.jpg` files.
+    if PHOTO_DIR.exists():
+        stem_prefix = f"{_safe_photo_stem(name)}_"
+        legacy_re = re.compile(rf"^{re.escape(name)}_\d+\.[A-Za-z0-9]+$")
+        for p in PHOTO_DIR.iterdir():
+            if not p.is_file():
+                continue
+            if p.name.startswith(stem_prefix) or legacy_re.match(p.name):
+                p.unlink(missing_ok=True)
     return True

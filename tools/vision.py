@@ -31,18 +31,20 @@ def _capture_camera() -> bytes | None:
     """Capture a frame from the Mac camera. Returns JPEG bytes or None."""
     try:
         import cv2
-        import numpy as np
 
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
+            cap.release()
             return None
 
-        # Let camera warm up for better exposure (more frames = better quality)
-        for _ in range(15):
-            cap.read()
+        try:
+            # Let camera warm up for better exposure (more frames = better quality)
+            for _ in range(15):
+                cap.read()
 
-        ret, frame = cap.read()
-        cap.release()
+            ret, frame = cap.read()
+        finally:
+            cap.release()
         if not ret:
             return None
 
@@ -105,6 +107,7 @@ def _annotate_image(image_bytes: bytes, faces: list[dict]) -> bytes:
 
 def _capture_screenshot() -> bytes | None:
     """Take a screenshot on macOS. Returns PNG bytes or None."""
+    path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
             path = f.name
@@ -113,11 +116,12 @@ def _capture_screenshot() -> bytes | None:
             timeout=5,
             check=True,
         )
-        data = Path(path).read_bytes()
-        Path(path).unlink(missing_ok=True)
-        return data
+        return Path(path).read_bytes()
     except Exception:
         return None
+    finally:
+        if path:
+            Path(path).unlink(missing_ok=True)
 
 
 @arcana.tool(
@@ -137,7 +141,7 @@ async def look() -> str:
     try:
         faces = await asyncio.to_thread(_detect_and_encode, image_bytes)
         for loc, enc in faces:
-            match = face_db.recognize(enc, debug=True)  # Enable debug logging
+            match = await asyncio.to_thread(face_db.recognize, enc, True)
             face_info.append({
                 "location": loc,
                 "name": match.name if match else "未知",
@@ -150,7 +154,7 @@ async def look() -> str:
         print(f"[vision] Face detection error: {e}")
 
     # Save image and get URL
-    url = _save_capture(annotated, "look")
+    url = await asyncio.to_thread(_save_capture, annotated, "look")
 
     # Build text-only result
     lines = [f"![摄像头画面]({url})"]
@@ -198,7 +202,9 @@ async def enroll_face(name: str) -> str:
         # Use the largest face (closest to camera)
         largest = max(faces, key=lambda f: (f[0][2] - f[0][0]) * (f[0][1] - f[0][3]))
         _, enc = largest
-        count = face_db.enroll(name, enc, image_bytes if i == 0 else None)
+        count = await asyncio.to_thread(
+            face_db.enroll, name, enc, image_bytes if i == 0 else None
+        )
         total_enrolled = count
         last_image = image_bytes
         results.append(f"第{i+1}张：已录入")
@@ -210,7 +216,7 @@ async def enroll_face(name: str) -> str:
         return "注册失败：3次拍照都没检测到人脸。请确保光线充足、正面对着摄像头。"
 
     # Save the last captured image
-    url = _save_capture(last_image, "enroll")
+    url = await asyncio.to_thread(_save_capture, last_image, "enroll")
 
     return (
         f"![注册照片]({url})\n"
@@ -223,10 +229,11 @@ async def enroll_face(name: str) -> str:
 @arcana.tool(
     when_to_use="当用户问'你认识谁'、'注册了哪些人'、'人脸列表'时",
     what_to_expect="返回已注册的人脸名单",
+    side_effect="read",
 )
 async def list_faces() -> str:
     """列出所有已注册的人脸。"""
-    names = face_db.list_known()
+    names = await asyncio.to_thread(face_db.list_known)
     if not names:
         return "还没有注册任何人脸。用 enroll_face 来注册。"
     return f"已注册 {len(names)} 人: {', '.join(names)}"
@@ -235,10 +242,11 @@ async def list_faces() -> str:
 @arcana.tool(
     when_to_use="当用户说'忘掉某人'、'删除人脸'时",
     what_to_expect="从数据库中删除指定人的人脸数据",
+    side_effect="write",
 )
 async def forget_face(name: str) -> str:
     """从数据库中删除一个人的人脸数据。"""
-    if face_db.forget(name):
+    if await asyncio.to_thread(face_db.forget, name):
         return f"已删除「{name}」的人脸数据。"
     return f"没有找到「{name}」的记录。"
 
@@ -247,6 +255,7 @@ async def forget_face(name: str) -> str:
     when_to_use="当用户说'看看屏幕'、'截个屏'，或需要了解桌面/应用状态时",
     what_to_expect="返回截屏图片链接",
     failure_meaning="截屏失败",
+    side_effect="read",
 )
 async def screenshot() -> str:
     """截取当前屏幕并返回图片链接。"""
@@ -254,9 +263,12 @@ async def screenshot() -> str:
     if image_bytes is None:
         return "截屏失败"
 
-    _ensure_captures_dir()
-    filename = f"screen_{int(time.time() * 1000)}.png"
-    (CAPTURES_DIR / filename).write_bytes(image_bytes)
-    url = f"/static/captures/{filename}"
+    def _save_png(data: bytes) -> str:
+        _ensure_captures_dir()
+        filename = f"screen_{int(time.time() * 1000)}.png"
+        (CAPTURES_DIR / filename).write_bytes(data)
+        return f"/static/captures/{filename}"
+
+    url = await asyncio.to_thread(_save_png, image_bytes)
 
     return f"![屏幕截图]({url})\n这是当前屏幕截图。"

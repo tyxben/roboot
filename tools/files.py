@@ -20,7 +20,9 @@ symlink-free relative paths can't dodge it. This is defense-in-depth that
 holds even when ROBOOT_TOOL_APPROVAL=off.
 """
 
+import asyncio
 import os
+import tempfile
 from pathlib import Path
 
 import arcana
@@ -36,6 +38,10 @@ DEFAULT_LINE_LIMIT = 400
 # Repo-relative paths that are secret at rest — never read or write.
 _SECRET_REPO_PATHS = {
     "config.yaml",
+    ".env",
+    ".env.local",
+    ".git",
+    "certs",
     ".identity",
     ".auth",
     ".faces",
@@ -45,6 +51,7 @@ _SECRET_REPO_PATHS = {
     ".todos.db",
     ".tool_audit",
     ".soul",
+    ".upgrade_pending",
 }
 # Repo-relative paths writable=NO, readable=YES (self-mod must use soul tools).
 _READONLY_REPO_PATHS = {"soul.md"}
@@ -56,6 +63,12 @@ _DENY_FRAGMENTS = (
     "/.gnupg/",
     "/.kube/",
     "/.config/gcloud/",
+    "/.config/gh/",
+    "/.claude/",
+    "/.netrc/",
+    "/.npmrc/",
+    "/library/launchagents/",
+    "/library/launchdaemons/",
 )
 # Both symlink forms of each — macOS resolves /var -> /private/var, /etc ->
 # /private/etc — so list both to avoid the policy silently no-op'ing.
@@ -137,6 +150,42 @@ def _deny_reason(path: str, *, for_write: bool) -> str | None:
     return None
 
 
+def _read_bounded_utf8(p: Path) -> tuple[str | None, int, bool]:
+    """Stream at most MAX_READ_BYTES (+1 sentinel) without loading huge files
+    into RAM, and trim any partial UTF-8 sequence split at the byte boundary."""
+    with open(p, "rb") as f:
+        chunk = f.read(MAX_READ_BYTES + 1)
+    truncated = len(chunk) > MAX_READ_BYTES
+    raw = chunk[:MAX_READ_BYTES]
+    if truncated:
+        # Back off at most 3 bytes if the cut bisected a multi-byte UTF-8 char.
+        for trim in range(4):
+            candidate = raw[:-trim] if trim else raw
+            try:
+                return candidate.decode("utf-8"), len(candidate), True
+            except UnicodeDecodeError:
+                continue
+        return None, len(raw), True
+    try:
+        return raw.decode("utf-8"), len(raw), False
+    except UnicodeDecodeError:
+        return None, len(raw), False
+
+
+def _atomic_write_text(p: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".roboot_tmp_", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 @arcana.tool(
     when_to_use=(
         "当用户要你查看某个文件的内容时（比单纯用 shell 的 cat 更好：可分页、"
@@ -157,13 +206,11 @@ async def read_file(path: str, offset: int = 0, limit: int = DEFAULT_LINE_LIMIT)
     if not p.is_file():
         return f"不是文件：{path}"
     try:
-        raw = p.read_bytes()[:MAX_READ_BYTES]
+        text, nbytes, _truncated = await asyncio.to_thread(_read_bounded_utf8, p)
     except Exception as e:
         return f"读取失败：{e}"
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return f"不是 UTF-8 文本文件（{len(raw)} 字节），无法显示：{path}"
+    if text is None:
+        return f"不是 UTF-8 文本文件（{nbytes} 字节），无法显示：{path}"
     lines = text.splitlines()
     total = len(lines)
     if offset < 0:
@@ -195,7 +242,7 @@ async def write_file(path: str, content: str) -> str:
     if not p.parent.exists():
         return f"父目录不存在：{p.parent}"
     try:
-        p.write_text(content, encoding="utf-8")
+        await asyncio.to_thread(_atomic_write_text, p, content)
     except Exception as e:
         return f"写入失败：{e}"
     return f"已写入 {path}（{len(content.encode('utf-8'))} 字节）"
@@ -221,7 +268,7 @@ async def edit_file(path: str, old_string: str, new_string: str) -> str:
     if not old_string:
         return "old_string 不能为空"
     try:
-        text = p.read_text(encoding="utf-8")
+        text = await asyncio.to_thread(p.read_text, encoding="utf-8")
     except Exception as e:
         return f"读取失败：{e}"
     count = text.count(old_string)
@@ -230,7 +277,9 @@ async def edit_file(path: str, old_string: str, new_string: str) -> str:
     if count > 1:
         return f"old_string 出现了 {count} 次（必须唯一），未修改——请加上更多上下文"
     try:
-        p.write_text(text.replace(old_string, new_string, 1), encoding="utf-8")
+        await asyncio.to_thread(
+            _atomic_write_text, p, text.replace(old_string, new_string, 1)
+        )
     except Exception as e:
         return f"写入失败：{e}"
     return f"已修改 {path}（替换 1 处）"

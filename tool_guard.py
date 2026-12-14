@@ -32,8 +32,8 @@ command-prefix tuples that auto-approve. Lets the user whitelist routine
 calls (e.g. `git status`) so the modal doesn't fire for noise.
 
 Wiring:
-    # in server.py startup
-    runtime._tool_gateway.confirmation_callback = tool_guard.confirmation_callback
+    # in server.py / run.py / adapters/telegram_bot.py
+    runtime = arcana.Runtime(..., confirmation_handler=tool_guard.confirmation_callback)
     tool_guard.register_broadcaster(_broadcast_to_local_ws)
 
     # in tools/shell.py decorator
@@ -177,12 +177,13 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
         "interpreter reads process substitution",
     ),
     (r"\beval\s+[\"']?\$\(", "eval of subshell output"),
+    (r"(?:^|[;&|])\s*eval\s+", "shell eval execution"),
     (r"(?:^|[;&|])\s*\.\s+<\(", "dot-source process substitution"),
     (r"\bsource\s+<\(", "source process substitution"),
     # ─── interpreter inline payload ───
-    # Allow `-c"x"` (no whitespace before quote) and `-c 'x'`.
+    # Allow preceding/combined flags like `bash -lc`, `python3 -u -c`, `node --eval`.
     (
-        r"\b(python[23]?|perl|ruby|node|php|deno|bash|sh|zsh|ksh)\s*-[ec][\"'\s]",
+        r"\b(python[23]?|perl|ruby|node|php|deno|bash|sh|zsh|ksh)\s+(?:-[^\s]+\s+)*-(?:[a-zA-Z]*[ec]|-eval)(?:[\s\"'=]|$)",
         "interpreter -e/-c payload",
     ),
     # `[^|;&]*` allows `python3 - <<EOF` (the `-` between python and `<<`).
@@ -190,6 +191,8 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
         r"\b(python[23]?|perl|ruby|node|php)[^|;&\n]*<<",
         "interpreter heredoc payload",
     ),
+    # ─── octal world-writable chmod ───
+    (r"\bchmod\s+(-[^\s]*\s+)*0?777\b", "chmod 777"),
     # ─── system config / sensitive paths ───
     (r">>?\s*/etc/", "overwrite /etc"),
     (r"\b(cp|mv|install)\b[^|;&]*\s/etc/", "place file in /etc"),
@@ -209,8 +212,12 @@ DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     ),
     # ─── Roboot at-rest secrets, anchored to path-like context ───
     (r"(?:^|[\s/'\"=])(?:\./)?config\.yaml(?:\s|$|['\"])", "touch repo config.yaml"),
+    (r"(?:^|[\s/'\"=])(?:\./)?soul\.md(?:\s|$|['\"])", "touch repo soul.md"),
     (r"(?:^|[\s/'\"=])\.identity/", "touch .identity/ (daemon key)"),
+    (r"(?:^|[\s/'\"=])\.auth/", "touch .auth/ (LAN token)"),
+    (r"(?:^|[\s/'\"=])certs/key\.pem(?:\s|$|['\"])", "touch TLS private key"),
     (r"(?:^|[\s/'\"=])\.faces/", "touch .faces/ (face DB)"),
+    (r"(?:^|[\s/'\"=])tool_allowlist\.json(?:\s|$|['\"])", "touch tool allowlist"),
     (
         r"(?:^|[\s/'\"=])\.chat_history\.db(?:\s|$|['\"])",
         "touch chat history db",
@@ -315,7 +322,11 @@ def _primary_text(tool_name: str, args: dict) -> str:
     if tool_name == "send_to_session":
         return str(args.get("text") or "")
     if tool_name == "create_claude_session":
-        return str(args.get("initial_prompt") or args.get("directory") or "")
+        directory = str(args.get("directory") or "").strip()
+        prompt = str(args.get("initial_prompt") or "").strip()
+        if directory and prompt:
+            return f"dir={directory} | prompt={prompt}"
+        return directory or prompt
     if tool_name in ("write_file", "edit_file"):
         return str(args.get("path") or "")
     return ""
@@ -328,13 +339,13 @@ _METACHAR_RE = re.compile(r"[;&|`$><\n\r]|\$\(|\|\|")
 
 
 def is_allowlisted(tool_name: str, args: dict) -> bool:
-    primary = _primary_text(tool_name, args).strip()
+    primary = _normalize(_primary_text(tool_name, args)).strip()
     if not primary or _METACHAR_RE.search(primary):
         return False
     for entry in _load_allowlist():
         if entry.get("tool") != tool_name:
             continue
-        prefix = (entry.get("prefix") or "").strip()
+        prefix = _normalize(entry.get("prefix") or "").strip()
         if not prefix or _METACHAR_RE.search(prefix):
             # Reject metachar-containing entries at lookup time so a user
             # can't write `prefix: "ls; rm -rf"` and feel safe.
@@ -350,6 +361,10 @@ def is_allowlisted(tool_name: str, args: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _safe_filename_part(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(text or "unknown"))[:64]
+
+
 def _log_audit(record: dict, suffix: str = "") -> Path | None:
     """Write an audit record. Best-effort: a write failure (disk full,
     read-only fs) must NEVER propagate. `gate()` calls this on the APPROVED
@@ -360,10 +375,10 @@ def _log_audit(record: dict, suffix: str = "") -> Path | None:
     try:
         AUDIT_DIR.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d-%H%M%S")
-        tag = record.get("tool", "unknown")
+        tag = _safe_filename_part(record.get("tool", "unknown"))
         name = f"{ts}-{uuid.uuid4().hex[:6]}-{tag}"
         if suffix:
-            name = f"{name}-{suffix}"
+            name = f"{name}-{_safe_filename_part(suffix)}"
         path = AUDIT_DIR / f"{name}.json"
         path.write_text(json.dumps(record, ensure_ascii=False, indent=2))
         return path
@@ -420,12 +435,23 @@ def resolve_decision(req_id: str, approved: bool) -> bool:
     """Called by a WS handler on receipt of a `tool_approval_decision` frame.
 
     Returns True if a pending request was actually resolved. False means the
-    request already timed out or never existed (stale click).
+    request already timed out or never existed (stale click). Thread-safe
+    across event loops via call_soon_threadsafe.
     """
     fut = _pending.pop(req_id, None)
     if fut is None or fut.done():
         return False
-    fut.set_result(approved)
+    fut_loop = fut.get_loop()
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is fut_loop:
+        fut.set_result(approved)
+    else:
+        fut_loop.call_soon_threadsafe(
+            lambda: None if fut.done() else fut.set_result(approved)
+        )
     return True
 
 
@@ -435,6 +461,18 @@ def resolve_decision(req_id: str, approved: bool) -> bool:
 
 
 def _args_summary(tool_name: str, args: dict) -> str:
+    if tool_name == "write_file":
+        path = str(args.get("path") or "")
+        content = str(args.get("content") or "")
+        preview = content[:400] + ("…" if len(content) > 400 else "")
+        return f"path={path} ({len(content.encode('utf-8'))} bytes)\n---\n{preview}"
+    if tool_name == "edit_file":
+        path = str(args.get("path") or "")
+        old = str(args.get("old_string") or "")
+        new = str(args.get("new_string") or "")
+        old_p = old[:200] + ("…" if len(old) > 200 else "")
+        new_p = new[:200] + ("…" if len(new) > 200 else "")
+        return f"path={path}\n- {old_p}\n+ {new_p}"
     primary = _primary_text(tool_name, args)
     if primary:
         return primary
@@ -585,11 +623,18 @@ async def gate(
         "issued_at": time.time(),
         "timeout_s": timeout,
     }
+    sent_any = False
     for bc in list(_broadcasters):
         try:
             await bc(frame)
+            sent_any = True
         except Exception as e:
             logger.warning("tool_guard broadcaster failed: %s", e)
+
+    if not sent_any:
+        _pending.pop(req_id, None)
+        _log_audit(record_base, suffix="NO-BROADCASTER")
+        return Decision.REJECTED
 
     try:
         approved = await asyncio.wait_for(fut, timeout=timeout)

@@ -36,6 +36,7 @@ import asyncio
 import difflib
 import logging
 import os
+import re
 import time
 import uuid
 from enum import Enum
@@ -83,13 +84,32 @@ def _make_diff(before: str, after: str, origin: str) -> str:
     )
 
 
-def _log_pending(diff: str, origin: str) -> Path:
-    PENDING_DIR.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    # Collisions on same-second writes are possible; add a short suffix.
-    path = PENDING_DIR / f"{ts}-{uuid.uuid4().hex[:6]}-{origin}.diff"
-    path.write_text(diff)
-    return path
+def _safe_filename_part(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", text or "unknown")[:64]
+
+
+def _is_autonomous_turn() -> bool:
+    """Return True if the current async context is an autonomous read-only turn
+    (e.g. proactive daily briefing), which must NEVER persist writes to soul.md."""
+    try:
+        import tool_guard
+
+        return tool_guard.current_origin.get() in tool_guard._AUTONOMOUS_ORIGINS
+    except Exception:
+        return False
+
+
+def _log_pending(diff: str, origin: str) -> Path | None:
+    try:
+        PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        safe_origin = _safe_filename_part(origin)
+        path = PENDING_DIR / f"{ts}-{uuid.uuid4().hex[:6]}-{safe_origin}.diff"
+        path.write_text(diff)
+        return path
+    except Exception:
+        logger.warning("soul_review: failed to write pending diff", exc_info=True)
+        return None
 
 
 # Pluggable broadcasters. `server.py` registers one that fans a frame to every
@@ -118,12 +138,23 @@ def resolve_decision(req_id: str, approved: bool) -> bool:
     """Called by WS handlers on receipt of a `soul_review_decision` frame.
 
     Returns True if a pending review was actually resolved. False means the
-    review already timed out or doesn't exist (stale click).
+    review already timed out or doesn't exist (stale click). Thread-safe across
+    event loops via call_soon_threadsafe.
     """
     fut = _pending.pop(req_id, None)
     if fut is None or fut.done():
         return False
-    fut.set_result(approved)
+    fut_loop = fut.get_loop()
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is fut_loop:
+        fut.set_result(approved)
+    else:
+        fut_loop.call_soon_threadsafe(
+            lambda: None if fut.done() else fut.set_result(approved)
+        )
     return True
 
 
@@ -143,6 +174,18 @@ async def review_write(
     """
     if before == after:
         return Decision.AUTO
+
+    # Autonomous turns (e.g. proactive daily briefing) are strictly read-only
+    # regardless of ROBOOT_SOUL_REVIEW mode, preventing prompt-injection
+    # persistence into soul.md.
+    if _is_autonomous_turn():
+        diff = _make_diff(before, after, origin)
+        logger.warning(
+            "soul_review: blocking write from autonomous turn (origin=%s)",
+            origin,
+        )
+        _log_pending(diff, f"{origin}-REJECTED-AUTONOMOUS")
+        return Decision.REJECTED
 
     mode = get_mode()
     if mode == Mode.OFF:
@@ -180,18 +223,26 @@ async def review_write(
         "diff": diff,
         "timeout_s": timeout,
     }
+    sent_any = False
     for bc in list(_broadcasters):
         try:
             await bc(frame)
+            sent_any = True
         except Exception as e:
             logger.warning("soul_review broadcaster failed: %s", e)
+
+    if not sent_any:
+        _pending.pop(req_id, None)
+        _log_pending(diff, f"{origin}-NO-BROADCASTER")
+        return Decision.REJECTED
 
     try:
         approved = await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError:
-        _pending.pop(req_id, None)
         _log_pending(diff, f"{origin}-TIMEOUT")
         return Decision.REJECTED
+    finally:
+        _pending.pop(req_id, None)
 
     if approved:
         return Decision.APPROVED
@@ -213,6 +264,11 @@ def review_write_sync(
     """
     if before == after:
         return Decision.AUTO
+
+    if _is_autonomous_turn():
+        diff = _make_diff(before, after, origin)
+        _log_pending(diff, f"{origin}-REJECTED-AUTONOMOUS")
+        return Decision.REJECTED
 
     mode = get_mode()
     if mode == Mode.OFF:

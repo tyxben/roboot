@@ -984,13 +984,23 @@ function loadSessions() {
 
 function renderSessionList() {
   var el = document.getElementById('session-list');
-  el.innerHTML = sessions.map(function(s) {
+  el.textContent = '';
+  sessions.forEach(function(s) {
     var active = currentId === s.id;
-    var label = s.project || s.name || s.id.substring(0,8);
-    return '<div class="session-item' + (active ? ' active' : '') + '" onclick="selectSession(\'' + s.id + '\')">'
-      + '<span class="dot" id="dot-' + s.id.replace(/[^a-zA-Z0-9]/g,'') + '"></span>'
-      + '<span class="label">' + label + '</span></div>';
-  }).join('');
+    var label = s.project || s.name || String(s.id || '').substring(0, 8);
+    var item = document.createElement('div');
+    item.className = 'session-item' + (active ? ' active' : '');
+    item.addEventListener('click', function() { selectSession(s.id); });
+    var dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.id = 'dot-' + String(s.id || '').replace(/[^a-zA-Z0-9]/g, '');
+    var lbl = document.createElement('span');
+    lbl.className = 'label';
+    lbl.textContent = label;
+    item.appendChild(dot);
+    item.appendChild(lbl);
+    el.appendChild(item);
+  });
 }
 
 function selectSession(id) {
@@ -1187,36 +1197,49 @@ function loadNetworkInfo() {
     .then(function(r) { return r.json(); })
     .then(function(data) {
       var container = document.getElementById('network-addresses');
-      var html = '';
+      container.textContent = '';
 
-      if (data.primary_ip) {
-        html += '<div style="margin-bottom:12px;">';
-        html += '<div style="color:var(--green);font-weight:600;margin-bottom:4px;">主要地址 (推荐)</div>';
-        html += '<div style="color:var(--text);background:rgba(0,0,0,0.3);padding:8px 12px;border-radius:6px;cursor:pointer;" onclick="copyToClipboard(\'' + data.urls[0] + '\')">';
-        html += data.urls[0];
-        html += '</div>';
-        html += '</div>';
+      if (data.primary_ip && data.urls && data.urls[0]) {
+        var wrap = document.createElement('div');
+        wrap.style.marginBottom = '12px';
+        var title = document.createElement('div');
+        title.style.cssText = 'color:var(--green);font-weight:600;margin-bottom:4px;';
+        title.textContent = '主要地址 (推荐)';
+        var box = document.createElement('div');
+        box.style.cssText = 'color:var(--text);background:rgba(0,0,0,0.3);padding:8px 12px;border-radius:6px;cursor:pointer;';
+        box.textContent = data.urls[0];
+        box.addEventListener('click', function() { copyToClipboard(data.urls[0]); });
+        wrap.appendChild(title);
+        wrap.appendChild(box);
+        container.appendChild(wrap);
       }
 
-      if (data.all_ips.length > 1) {
-        html += '<div>';
-        html += '<div style="color:var(--text-dim);font-weight:600;margin-bottom:4px;">其他网络接口</div>';
+      if (data.all_ips && data.all_ips.length > 1) {
+        var otherWrap = document.createElement('div');
+        var otherTitle = document.createElement('div');
+        otherTitle.style.cssText = 'color:var(--text-dim);font-weight:600;margin-bottom:4px;';
+        otherTitle.textContent = '其他网络接口';
+        otherWrap.appendChild(otherTitle);
+        var proto = data.ssl_enabled ? 'https' : 'http';
         data.all_ips.forEach(function(ip) {
           if (ip !== data.primary_ip) {
-            var url = 'http://' + ip + ':8765';
-            html += '<div style="color:var(--text-dim);background:rgba(0,0,0,0.2);padding:6px 10px;border-radius:6px;margin-bottom:4px;cursor:pointer;" onclick="copyToClipboard(\'' + url + '\')">';
-            html += url;
-            html += '</div>';
+            var url = tokenizeUrl(proto + '://' + ip + ':8765');
+            var item = document.createElement('div');
+            item.style.cssText = 'color:var(--text-dim);background:rgba(0,0,0,0.2);padding:6px 10px;border-radius:6px;margin-bottom:4px;cursor:pointer;';
+            item.textContent = url;
+            item.addEventListener('click', function() { copyToClipboard(url); });
+            otherWrap.appendChild(item);
           }
         });
-        html += '</div>';
+        container.appendChild(otherWrap);
       }
 
       if (!data.primary_ip) {
-        html = '<div style="color:var(--red);">未检测到网络连接</div>';
+        var err = document.createElement('div');
+        err.style.color = 'var(--red)';
+        err.textContent = '未检测到网络连接';
+        container.appendChild(err);
       }
-
-      container.innerHTML = html;
 
       // Refresh QR code (img tags can't send auth headers -> tokenize URL)
       document.getElementById('qr-code-img').src = tokenizeUrl('/api/qr-code?t=' + Date.now());
@@ -1254,32 +1277,22 @@ function scheduleRelayRefresh(expiresAt) {
   if (_relayRefreshTimer) { clearTimeout(_relayRefreshTimer); _relayRefreshTimer = null; }
   if (_relayExpiryTimer) { clearInterval(_relayExpiryTimer); _relayExpiryTimer = null; }
 
-  // Update the countdown display every second
+  // Update status display without auto-rotating the relay token (auto-rotate
+  // kicked already-paired phones whenever the Network tab opened).
   _relayExpiryTimer = setInterval(function() {
     var remaining = Math.floor(expiresAt - Date.now() / 1000);
     var el = document.getElementById('relay-expiry');
     if (!el) return;
     if (remaining <= 0) {
-      el.textContent = 'Token expired';
-      el.style.color = 'var(--red)';
+      el.textContent = '链接有效（点下方手动刷新轮换）';
+      el.style.color = 'var(--text-dim)';
     } else {
       var mins = Math.floor(remaining / 60);
       var secs = remaining % 60;
-      el.textContent = 'Expires in ' + mins + ':' + (secs < 10 ? '0' : '') + secs;
-      el.style.color = remaining < 60 ? 'var(--red)' : 'var(--text-dim)';
+      el.textContent = '已生成（建议 ' + mins + ':' + (secs < 10 ? '0' : '') + secs + ' 后按需刷新）';
+      el.style.color = 'var(--text-dim)';
     }
   }, 1000);
-
-  // Auto-refresh when less than 60 seconds remain
-  var msUntilRefresh = (expiresAt - 60) * 1000 - Date.now();
-  if (msUntilRefresh <= 0) {
-    // Already within the refresh window — refresh now
-    refreshRelayToken();
-  } else {
-    _relayRefreshTimer = setTimeout(function() {
-      refreshRelayToken();
-    }, msUntilRefresh);
-  }
 }
 
 function refreshRelayToken() {
@@ -1440,9 +1453,18 @@ function connectWS() {
       // Throttled render — update DOM at most every 80ms
       scheduleRender();
 
-      // JARVIS: just accumulate, speak after done (server extracts spoken part)
-      if (jarvisMode && !isSpeaking) {
-        setJarvisState('thinking');
+      // Incremental streaming TTS: as soon as the first `> ...\n` spoken
+      // blockquote closes, fire TTS immediately instead of waiting for `done`.
+      if (jarvisMode) {
+        if (!streamSpokenFired) {
+          var spokenMatch = streamText.match(/^> ([^\n]+)\n/m);
+          if (spokenMatch && spokenMatch[1] && spokenMatch[1].trim()) {
+            streamSpokenFired = true;
+            queueSpeak('> ' + spokenMatch[1].trim());
+          } else if (!isSpeaking) {
+            setJarvisState('thinking');
+          }
+        }
       }
 
     } else if (data.type === 'tool_start') {
@@ -1462,8 +1484,9 @@ function connectWS() {
       // Stream complete — final render
       removeThinking();
       if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+      var finalContent = data.content || streamText;
       if (streamBubble) {
-        streamBubble.innerHTML = renderMD(data.content || streamText);
+        streamBubble.innerHTML = renderMD(finalContent);
         if (data.tools_used > 0) {
           var b = document.createElement('div');
           b.className = 'tools-badge';
@@ -1471,27 +1494,42 @@ function connectWS() {
           streamBubble.appendChild(b);
         }
         document.getElementById('chat-messages').scrollTop = 999999;
+      } else if (finalContent) {
+        // Non-delta fallback (e.g. RUN_COMPLETE emitted content with zero chunks)
+        addChatMsg('bot', finalContent, data.tools_used);
       }
       if (data.sessions && data.sessions.length > 0) {
         addSessionButtons(data.sessions);
       }
-      // JARVIS: send full text to server TTS — server extracts spoken part
-      if (jarvisMode && (data.content || streamText)) {
-        queueSpeak(data.content || streamText);
+      // JARVIS: speak on done ONLY if incremental streaming TTS didn't already fire
+      if (jarvisMode && !streamSpokenFired && finalContent) {
+        queueSpeak(finalContent);
       }
       streamBubble = null;
       streamText = '';
+      streamSpokenFired = false;
       document.getElementById('chat-send-btn').disabled = false;
 
     } else if (data.type === 'response') {
-      // Non-streaming fallback (welcome message etc.)
-      removeThinking();
+      // Non-streaming message (welcome message, proactive briefing, etc.)
+      if (data.history_session_id) {
+        try { sessionStorage.setItem('roboot_history_session_id', data.history_session_id); } catch (_) {}
+      }
+      if (data.kind !== 'briefing') {
+        removeThinking();
+        document.getElementById('chat-send-btn').disabled = false;
+      }
       addChatMsg('bot', data.content, data.tools_used);
-      document.getElementById('chat-send-btn').disabled = false;
+      if (jarvisMode && data.kind === 'briefing' && data.content) {
+        queueSpeak(data.content);
+      }
 
     } else if (data.type === 'error') {
       removeThinking();
       addChatMsg('bot', '错误: ' + data.content);
+      streamBubble = null;
+      streamText = '';
+      streamSpokenFired = false;
       document.getElementById('chat-send-btn').disabled = false;
       if (jarvisMode) setTimeout(function() { startListening(true); }, 1000);
 
@@ -1514,7 +1552,18 @@ function connectWS() {
       loadSessions();
     }
   };
-  ws.onclose = function() { ws = null; };
+  ws.onclose = function() {
+    ws = null;
+    streamBubble = null;
+    streamText = '';
+    streamSpokenFired = false;
+    removeThinking();
+    document.getElementById('chat-send-btn').disabled = false;
+    // Auto-reconnect with bounded backoff so transient drops don't strand the console.
+    setTimeout(function() {
+      if (!ws) connectWS();
+    }, 2000);
+  };
 }
 
 function addChatMsg(role, text, tools) {
@@ -1569,11 +1618,34 @@ function addSessionButtons(sessionsList) {
   box.scrollTop = box.scrollHeight;
 }
 
+var streamSpokenFired = false;
+var _resumeSent = false;
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderMD(t) {
+  // Escape ALL raw HTML first to prevent prompt-injection DOM XSS.
+  t = escapeHtml(t);
   t = t.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
   t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
   t = t.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-  t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" style="max-width:100%;border-radius:8px;margin:8px 0;">');
+  t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(_m, alt, rawSrc) {
+    var src = rawSrc.replace(/&amp;/g, '&').trim();
+    if (!/^(\/static\/|\/api\/|https?:\/\/)/i.test(src)) {
+      return '[' + alt + ']';
+    }
+    if (src.indexOf('/static/captures/') === 0) {
+      src = tokenizeUrl(src);
+    }
+    return '<img src="' + escapeHtml(src) + '" alt="' + alt + '" style="max-width:100%;border-radius:8px;margin:8px 0;">';
+  });
   t = t.replace(/\n/g, '<br>');
   return t;
 }
@@ -1583,7 +1655,16 @@ function chatSend() {
   var text = inp.value.trim();
   if (!text || !ws || ws.readyState !== 1) return;
   addChatMsg('user', text);
-  ws.send(JSON.stringify({ content: text }));
+  var payload = { content: text };
+  if (!_resumeSent) {
+    _resumeSent = true;
+    try {
+      var prevId = sessionStorage.getItem('roboot_history_session_id');
+      if (prevId) payload.resume_session_id = prevId;
+    } catch (_) {}
+  }
+  streamSpokenFired = false;
+  ws.send(JSON.stringify(payload));
   inp.value = ''; inp.style.height = 'auto';
   document.getElementById('chat-send-btn').disabled = true;
 }
@@ -1840,25 +1921,36 @@ function drainSpeakQueue() {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text: text }),
-  }).then(function(r) { return r.blob(); })
+  }).then(function(r) {
+      if (!r.ok) throw new Error('tts ' + r.status);
+      return r.blob();
+    })
     .then(function(blob) {
+      if (!blob || blob.size === 0) {
+        drainSpeakQueue();
+        return;
+      }
       var url = URL.createObjectURL(blob);
+      currentAudioUrl = url;
       currentAudio = new Audio(url);
-      currentAudio.onended = function() {
+      var finish = function() {
         URL.revokeObjectURL(url);
+        if (currentAudioUrl === url) currentAudioUrl = null;
         currentAudio = null;
         drainSpeakQueue();
       };
-      currentAudio.onerror = function() {
-        URL.revokeObjectURL(url);
-        currentAudio = null;
-        drainSpeakQueue();
-      };
-      currentAudio.play();
+      currentAudio.onended = finish;
+      currentAudio.onerror = finish;
+      var p = currentAudio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(finish);
+      }
     }).catch(function() {
       drainSpeakQueue();
     });
 }
+
+var currentAudioUrl = null;
 
 function stopSpeaking() {
   speakQueue = [];
@@ -1866,6 +1958,10 @@ function stopSpeaking() {
   if (currentAudio) {
     currentAudio.pause();
     currentAudio = null;
+  }
+  if (currentAudioUrl) {
+    URL.revokeObjectURL(currentAudioUrl);
+    currentAudioUrl = null;
   }
 }
 

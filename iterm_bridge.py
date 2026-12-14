@@ -103,7 +103,10 @@ def _render_line_ansi(line) -> str:
         parts.append(line.string_at(x))
         x += 1
     parts.append(_SGR_RESET)
-    return "".join(parts).rstrip()
+    # Strip trailing whitespace BEFORE appending final reset so spaces don't
+    # get stranded ahead of \x1b[0m.
+    rendered = "".join(parts[:-1]).rstrip()
+    return rendered + _SGR_RESET if rendered else ""
 
 
 @dataclass
@@ -129,42 +132,63 @@ class ITermBridge:
                 self._conn = await iterm2.Connection.async_create()
             return self._conn
 
+    async def _reset_connection(self) -> None:
+        async with self._lock:
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            ws = getattr(conn, "websocket", None)
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
     async def _get_app(self) -> iterm2.App:
-        conn = await self._ensure_connected()
-        return await iterm2.async_get_app(conn)
+        try:
+            conn = await self._ensure_connected()
+            return await iterm2.async_get_app(conn)
+        except Exception:
+            await self._reset_connection()
+            conn = await self._ensure_connected()
+            return await iterm2.async_get_app(conn)
 
     async def list_sessions(self) -> list[SessionInfo]:
         """List all iTerm2 sessions with Claude Code running."""
-        try:
-            app = await self._get_app()
-        except Exception:
-            # Reconnect on failure
-            self._conn = None
-            app = await self._get_app()
+        app = await self._get_app()
 
-        results = []
-        for w in app.terminal_windows:
-            for t in w.tabs:
-                for s in t.sessions:
-                    name = s.name or ""
-                    # Get variable info
-                    try:
-                        pid = str(await s.async_get_variable("jobPid") or "")
-                        tty = str(await s.async_get_variable("tty") or "")
-                        cwd = str(await s.async_get_variable("path") or "")
-                    except Exception:
-                        pid, tty, cwd = "", "", ""
+        raw_sessions = [
+            s
+            for w in app.terminal_windows
+            for t in w.tabs
+            for s in t.sessions
+        ]
 
-                    project = cwd.rstrip("/").split("/")[-1] if cwd else name
-                    results.append(SessionInfo(
-                        session_id=s.session_id,
-                        name=name,
-                        pid=pid,
-                        tty=tty,
-                        cwd=cwd,
-                        project=project or s.session_id[:8],
-                    ))
-        return results
+        async def _inspect(s) -> SessionInfo:
+            name = s.name or ""
+            try:
+                pid_v, tty_v, cwd_v = await asyncio.gather(
+                    s.async_get_variable("jobPid"),
+                    s.async_get_variable("tty"),
+                    s.async_get_variable("path"),
+                )
+                pid, tty, cwd = str(pid_v or ""), str(tty_v or ""), str(cwd_v or "")
+            except Exception:
+                pid, tty, cwd = "", "", ""
+
+            project = cwd.rstrip("/").split("/")[-1] if cwd else name
+            return SessionInfo(
+                session_id=s.session_id,
+                name=name,
+                pid=pid,
+                tty=tty,
+                cwd=cwd,
+                project=project or s.session_id[:8],
+            )
+
+        if not raw_sessions:
+            return []
+        return list(await asyncio.gather(*(_inspect(s) for s in raw_sessions)))
 
     async def read_session(self, session_id: str, num_lines: int = 150) -> str:
         """Read the last N lines from a session. Fast — no AppleScript."""
@@ -322,9 +346,10 @@ class ITermBridge:
 
     async def create_session(self, directory: str, initial_prompt: str = "") -> str:
         """Create a new iTerm2 tab and start Claude Code."""
+        import shlex
+
         try:
-            conn = await self._ensure_connected()
-            app = await iterm2.async_get_app(conn)
+            app = await self._get_app()
             window = app.current_terminal_window
             if not window:
                 return "没有打开的 iTerm2 窗口"
@@ -332,10 +357,12 @@ class ITermBridge:
             tab = await window.async_create_tab()
             session = tab.current_session
 
-            cmd = f"cd {directory} && claude"
+            quoted_dir = shlex.quote(directory)
             if initial_prompt:
-                escaped = initial_prompt.replace('"', '\\"')
-                cmd = f'cd {directory} && claude "{escaped}"'
+                quoted_prompt = shlex.quote(initial_prompt)
+                cmd = f"cd {quoted_dir} && claude {quoted_prompt}"
+            else:
+                cmd = f"cd {quoted_dir} && claude"
 
             await session.async_send_text(cmd + "\n")
             await asyncio.sleep(2)
@@ -344,7 +371,7 @@ class ITermBridge:
             return f"创建失败: {e}"
 
     async def close(self):
-        self._conn = None
+        await self._reset_connection()
 
 
 # Singleton

@@ -95,6 +95,8 @@ def _baseline_responder(*, new_remote_head: str = "newsha1111111"):
             return _Result(0, "")
         if argv[:4] == ("git", "pull", "--ff-only", "origin"):
             return _Result(0)
+        if argv[:3] == ("git", "merge", "--ff-only"):
+            return _Result(0)
         if "pytest" in " ".join(argv):
             return _Result(0, "ok", "")
         if argv[:3] == ("git", "reset", "--hard"):
@@ -174,7 +176,9 @@ async def test_gate_on_verified_tag_pulls(
     await self_upgrade._tick(app=None)
 
     assert lookups == ["newsha1111111"]
-    assert any(c[:4] == ("git", "pull", "--ff-only", "origin") for c in calls)
+    # Signed-tag mode must merge the exact verified SHA (no second network pull / TOCTOU).
+    assert any(c == ("git", "merge", "--ff-only", "newsha1111111") for c in calls)
+    assert not any(c[:2] == ("git", "pull") for c in calls)
     assert any("pytest" in " ".join(c) for c in calls)
     assert _patch_restart == ["oldsha0000000"]
     assert _isolate_sentinel.exists()

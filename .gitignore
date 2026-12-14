@@ -27,3 +27,6 @@ relay/dist/
 .tool_audit/
 .claude/
 .venv/
+.upgrade_pending
+.proactive_inbox.json
+*.egg-info/

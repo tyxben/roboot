@@ -14,7 +14,7 @@ hop at a time, re-validating each Location's host — so a public URL can't 302
 you onto an internal one.
 """
 
-import html
+import asyncio
 import ipaddress
 import logging
 import socket
@@ -164,14 +164,20 @@ async def _get(url: str, *, data: dict | None = None) -> "tuple[int, dict, str]"
     method = "POST" if data is not None else "GET"
     timeout = httpx.Timeout(REQUEST_TIMEOUT, connect=REQUEST_TIMEOUT)
     for _ in range(MAX_REDIRECTS + 1):
-        # Resolve+validate AND pin the IP on every hop, before connecting.
-        ok, reason, ip = _resolve_validated(url)
+        # Resolve+validate AND pin the IP on every hop (offloaded so DNS never
+        # blocks the asyncio event loop).
+        ok, reason, ip = await asyncio.to_thread(_resolve_validated, url)
         if not ok:
             raise ValueError(reason)
         host = urllib.parse.urlparse(url).hostname or ""
         transport = _pinned_transport(host, ip)
+        # trust_env=False prevents HTTP_PROXY/HTTPS_PROXY env vars from
+        # overriding the pinned transport and bypassing SSRF IP pinning.
         async with httpx.AsyncClient(
-            transport=transport, follow_redirects=False, timeout=timeout
+            transport=transport,
+            follow_redirects=False,
+            timeout=timeout,
+            trust_env=False,
         ) as cli:
             req = cli.build_request(
                 method, url, headers={"User-Agent": _UA}, data=data
@@ -196,7 +202,7 @@ async def _get(url: str, *, data: dict | None = None) -> "tuple[int, dict, str]"
                         break
                 ctype = resp.headers.get("content-type", "")
                 text = bytes(buf).decode(resp.encoding or "utf-8", errors="replace")
-                return resp.status_code, {"content-type": ctype}, text
+                return resp.status_code, {"content-type": ctype, "final-url": url}, text
             finally:
                 await resp.aclose()
     raise ValueError("重定向次数过多")
@@ -216,21 +222,19 @@ async def web_fetch(url: str) -> str:
     url = (url or "").strip()
     if not url:
         return "URL 不能为空"
-    ok, reason = _validate_url(url)
-    if not ok:
-        return reason
     try:
         status, headers, body = await _get(url)
     except ValueError as e:
         return str(e)
     except Exception as e:
         return f"抓取失败：{e}"
+    final_url = headers.get("final-url") or url
     ctype = headers.get("content-type", "")
     if "html" in ctype or (not ctype and "<html" in body[:2000].lower()):
         body = _html_to_text(body)
     if len(body) > MAX_RETURN_CHARS:
         body = body[:MAX_RETURN_CHARS] + "\n…(内容已截断)"
-    prefix = f"[HTTP {status}] {url}\n"
+    prefix = f"[HTTP {status}] {final_url}\n"
     return prefix + (body or "(空响应)")
 
 
@@ -308,5 +312,5 @@ async def web_search(query: str, limit: int = 5) -> str:
     results = parser.results[: max(1, min(limit, 10))]
     if not results:
         return f"没有找到「{query}」的结果"
-    lines = [f"{i + 1}. {html.unescape(t)}\n   {u}" for i, (t, u) in enumerate(results)]
+    lines = [f"{i + 1}. {t}\n   {u}" for i, (t, u) in enumerate(results)]
     return f"「{query}」的搜索结果：\n" + "\n".join(lines)

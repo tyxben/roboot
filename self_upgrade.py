@@ -187,6 +187,27 @@ async def _pull_ff_only() -> bool:
     return True
 
 
+async def _merge_ff_only(target_sha: str) -> bool:
+    """Fast-forward directly to an already-fetched, already-verified SHA so
+    no second network fetch can swap origin/main after tag verification (TOCTOU)."""
+    r = await _run(
+        "git",
+        "merge",
+        "--ff-only",
+        target_sha,
+        cwd=REPO_ROOT,
+        timeout=PULL_TIMEOUT,
+    )
+    if r.returncode != 0:
+        log.error(
+            "[self_upgrade] git merge --ff-only %s failed: %s",
+            target_sha[:12],
+            r.stderr.strip(),
+        )
+        return False
+    return True
+
+
 async def _reset_hard(sha: str) -> bool:
     r = await _run("git", "reset", "--hard", sha, cwd=REPO_ROOT)
     if r.returncode != 0:
@@ -274,6 +295,16 @@ def _write_sentinel(new_sha: str) -> None:
         )
     except OSError as e:
         log.warning("[self_upgrade] failed to write sentinel: %s", e)
+
+
+def clear_sentinel() -> None:
+    """Remove leftover `.upgrade_pending` marker after restart so it never
+    dirties the git working tree or blocks future upgrades."""
+    try:
+        if SENTINEL_PATH.exists():
+            SENTINEL_PATH.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("[self_upgrade] failed to clear sentinel: %s", e)
 
 
 async def _broadcast_upgrading(new_sha: str) -> None:
@@ -395,6 +426,7 @@ async def _tick(app) -> None:
         return
 
     # 5b. Optional gate: require a verified signed tag at origin/main.
+    verified_sha: Optional[str] = None
     if os.environ.get("ROBOOT_UPGRADE_REQUIRE_SIGNED_TAG") == "1":
         remote_head = await _rev_parse("origin/main")
         if not remote_head:
@@ -409,15 +441,20 @@ async def _tick(app) -> None:
                 "signed tag"
             )
             return
+        verified_sha = remote_head
         log.info(
             "[self_upgrade] origin/main at verified tag %s, proceeding",
             verified,
         )
 
-    # 6. pull
-    if not await _pull_ff_only():
-        # Pull with --ff-only can't corrupt the tree on failure; nothing to roll back.
-        return
+    # 6. advance HEAD (pinned merge when signed-tag verified to close TOCTOU)
+    if verified_sha is not None:
+        if not await _merge_ff_only(verified_sha):
+            return
+    else:
+        if not await _pull_ff_only():
+            # Pull with --ff-only can't corrupt the tree on failure; nothing to roll back.
+            return
 
     new_sha = await _current_head()
     if not new_sha or new_sha == old_sha:
@@ -432,6 +469,22 @@ async def _tick(app) -> None:
         log.error(
             "[self_upgrade] smoke tests failed, rolling back to %s",
             old_sha[:12],
+        )
+        await _reset_hard(old_sha)
+        return
+
+    # 7b. Re-check in-flight turns right before exec (a chat turn may have
+    # started during the 60s smoke test run).
+    try:
+        import server
+
+        in_flight_now = int(server.get_in_flight_count())
+    except Exception:
+        in_flight_now = 0
+    if in_flight_now > 0:
+        log.info(
+            "[self_upgrade] %d chat turn(s) started during tests; rolling back and deferring",
+            in_flight_now,
         )
         await _reset_hard(old_sha)
         return
@@ -454,6 +507,7 @@ async def run_upgrade_loop(app, interval_s: int = 3600) -> None:
     ``app`` is unused today but kept in the signature so callers can pass
     the FastAPI app; future ticks may want to read app state.
     """
+    clear_sentinel()
     log.info(
         "[self_upgrade] loop started (interval=%ss, repo=%s)",
         interval_s,
