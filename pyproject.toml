@@ -1,10 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "roboot"
 version = "0.1.0"
 description = "Personal AI agent hub — voice, terminal, Claude Code management"
 requires-python = ">=3.11"
 dependencies = [
-    "arcana-agent[all-providers]>=1.0,<2",
+    "arcana-agent[all-providers]>=1.4.2,<2",
     "pyyaml>=6.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
@@ -49,20 +53,31 @@ dev = [
 ]
 
 [project.scripts]
-roboot = "run:main"
+roboot = "run:cli"
 
 [tool.setuptools]
-packages = ["adapters", "tools", "evolution"]
+packages = ["adapters", "adapters.stt", "tools", "evolution"]
 py-modules = [
     "app",
+    "auth",
     "chat_handler",
     "chat_store",
+    "filevault_status",
     "identity",
     "iterm_bridge",
+    "mcp_bootstrap",
+    "memory",
     "network_utils",
+    "proactive",
     "relay_client",
     "run",
+    "self_upgrade",
     "server",
+    "session_watcher",
+    "soul_review",
+    "text_utils",
+    "tool_guard",
+    "tts_synth",
 ]
 
 [tool.uv]

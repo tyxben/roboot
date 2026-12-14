@@ -110,8 +110,13 @@ def fake_client(monkeypatch):
     return _FakeClient
 
 
-def _tool(name: str) -> MCPToolSpec:
-    return MCPToolSpec(name=name, description="x", input_schema={"type": "object"})
+def _tool(name: str, annotations: dict | None = None) -> MCPToolSpec:
+    return MCPToolSpec(
+        name=name,
+        description="x",
+        input_schema={"type": "object"},
+        annotations=annotations or {},
+    )
 
 
 async def test_connect_empty_returns_none():
@@ -121,7 +126,13 @@ async def test_connect_empty_returns_none():
 
 
 async def test_connect_success_registers_dotted_tools(fake_client):
-    fake_client.behavior = {"mi": [_tool("get_briefing"), _tool("send_alert")]}
+    fake_client.behavior = {
+        "mi": [
+            _tool("get_briefing", annotations={"readOnlyHint": True}),
+            _tool("get_unannotated"),
+            _tool("send_alert"),
+        ]
+    }
     reg = ToolRegistry()
     client, connected = await mcp_bootstrap.connect_mcp_servers(
         reg, [MCPServerConfig(name="mi", command="x")]
@@ -130,10 +141,46 @@ async def test_connect_success_registers_dotted_tools(fake_client):
     names = set(reg.list_tools())
     # Dotted server.tool naming → these land OUTSIDE tool_guard's native set.
     assert "mi.get_briefing" in names
+    assert "mi.get_unannotated" in names
     assert "mi.send_alert" in names
-    # Arcana classifies 'send_*' WRITE / 'get_*' READ; the WRITE one gates.
-    assert reg.get("mi.send_alert").spec.side_effect.value == "write"
+    # Arcana >= 1.1 is fail-closed: only explicit readOnlyHint=True is READ;
+    # unannotated get_* and send_* both conservatively default to WRITE.
     assert reg.get("mi.get_briefing").spec.side_effect.value == "read"
+    assert reg.get("mi.get_unannotated").spec.side_effect.value == "write"
+    assert reg.get("mi.get_unannotated").spec.requires_confirmation is True
+    assert reg.get("mi.send_alert").spec.side_effect.value == "write"
+
+
+async def test_connect_read_only_map_downgrades_unannotated_tools(fake_client):
+    """Operator-configured `read_only_tools` downgrades trusted unannotated
+    tools to READ + requires_confirmation=False, while never overriding explicit
+    destructiveHint=True or readOnlyHint=False annotations."""
+    fake_client.behavior = {
+        "mi": [
+            _tool("get_briefing"),  # unannotated, in allowlist -> READ
+            _tool("trigger_fetch"),  # unannotated, NOT in allowlist -> WRITE
+            _tool("danger_read", annotations={"destructiveHint": True}),
+            _tool("mutating_read", annotations={"readOnlyHint": False}),
+        ]
+    }
+    reg = ToolRegistry()
+    _, connected = await mcp_bootstrap.connect_mcp_servers(
+        reg,
+        [MCPServerConfig(name="mi", command="x")],
+        read_only_map={"mi": {"get_briefing", "danger_read", "mutating_read"}},
+    )
+    assert connected == ["mi"]
+
+    briefing_spec = reg.get("mi.get_briefing").spec
+    assert briefing_spec.side_effect.value == "read"
+    assert briefing_spec.requires_confirmation is False
+
+    assert reg.get("mi.trigger_fetch").spec.side_effect.value == "write"
+
+    # Explicit server safety annotations always win over operator allowlist.
+    assert reg.get("mi.danger_read").spec.side_effect.value == "write"
+    assert reg.get("mi.danger_read").spec.requires_confirmation is True
+    assert reg.get("mi.mutating_read").spec.side_effect.value == "write"
 
 
 async def test_connect_graceful_degrade(fake_client, caplog):

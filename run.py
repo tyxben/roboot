@@ -18,6 +18,7 @@ import yaml
 import arcana
 
 # --- Tools ---
+import tool_guard
 from tools.shell import shell
 from tools.claude_code import (
     list_sessions,
@@ -25,8 +26,19 @@ from tools.claude_code import (
     send_to_session,
     create_claude_session,
 )
-from tools.vision import look, screenshot
-from tools.soul import build_personality, summarize_sessions
+from tools.vision import look, screenshot, enroll_face, list_faces, forget_face
+from tools.soul import (
+    update_self,
+    remember_user,
+    add_note,
+    build_personality,
+    summarize_sessions,
+)
+from tools.scheduler import schedule_reminder, list_reminders, cancel_reminder
+from tools.files import read_file, write_file, edit_file
+from tools.web import web_fetch, web_search
+from tools.chat_search import search_chat
+from tools.todos import add_todo, list_todos, complete_todo, cancel_todo
 
 ALL_TOOLS = [
     shell,
@@ -36,6 +48,25 @@ ALL_TOOLS = [
     create_claude_session,
     look,
     screenshot,
+    enroll_face,
+    list_faces,
+    forget_face,
+    update_self,
+    remember_user,
+    add_note,
+    schedule_reminder,
+    list_reminders,
+    cancel_reminder,
+    read_file,
+    write_file,
+    edit_file,
+    web_fetch,
+    web_search,
+    search_chat,
+    add_todo,
+    list_todos,
+    complete_todo,
+    cancel_todo,
 ]
 
 
@@ -81,8 +112,12 @@ async def main() -> None:
 
     config = load_config()
 
-    # Filter out empty API keys
-    providers = {k: v for k, v in config.get("providers", {}).items() if v and not v.startswith("sk-...")}
+    # Filter out empty / placeholder API keys safely
+    providers = {
+        k: v
+        for k, v in (config.get("providers") or {}).items()
+        if isinstance(v, str) and v and not v.startswith("sk-...")
+    }
     if not providers:
         print("请先配置 API key:")
         print("  1. cp config.example.yaml config.yaml")
@@ -100,7 +135,7 @@ async def main() -> None:
         channel=channel, sessions_summary=sessions_summary
     )
 
-    # Build Arcana Runtime
+    # Build Arcana Runtime + wire tool_guard via public confirmation_handler
     runtime = arcana.Runtime(
         providers=providers,
         tools=ALL_TOOLS,
@@ -109,7 +144,15 @@ async def main() -> None:
             default_provider=default_provider,
             default_model=config.get("default_model"),
         ),
+        confirmation_handler=tool_guard.confirmation_callback,
     )
+    if runtime._tool_gateway is not None:
+        try:
+            tool_guard.set_native_tools(
+                set(runtime._tool_gateway.registry.list_tools())
+            )
+        except Exception:
+            pass
 
     # Build I/O
     io_adapter = build_io(config, args.voice)
@@ -143,5 +186,10 @@ async def main() -> None:
         await runtime.close()
 
 
-if __name__ == "__main__":
+def cli() -> None:
+    """Synchronous console-script entrypoint for `roboot`."""
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    cli()

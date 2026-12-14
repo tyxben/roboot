@@ -4,7 +4,8 @@ requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14'",
     "python_full_version == '3.13.*'",
-    "python_full_version < '3.13'",
+    "python_full_version == '3.12.*'",
+    "python_full_version < '3.12'",
 ]
 
 [manifest]
@@ -186,7 +187,7 @@ wheels = [
 
 [[package]]
 name = "arcana-agent"
-version = "1.0.0"
+version = "1.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -197,9 +198,9 @@ dependencies = [
     { name = "rich" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/2d/f07c192c62287bb6d3070b81f4d08f9a8adb447f1e5ab8e631e0efe47af7/arcana_agent-1.0.0.tar.gz", hash = "sha256:214dfa84b6e0f93fddb735d571f71ca3ae3f15601a1a2639fa20d665baae33da", size = 837786 }
+sdist = { url = "https://files.pythonhosted.org/packages/a1/df/eb0bebd7b6715e0fee10ffd6643c98b1f72f23061f820ac9e2b7b726f0b3/arcana_agent-1.4.2.tar.gz", hash = "sha256:bb1ceb219f37640539d664fbf02b78b021b4fd95b45314adc5cdb05db0469863", size = 1286102 }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/62/82/31c0fbdab54243439b3eb6e3f11015406fb35d284185da2e4ee3e6076a45/arcana_agent-1.0.0-py3-none-any.whl", hash = "sha256:392a469405510eb353116b2d9aff10462265e487606df5668d01b8f01048ec32", size = 304062 },
+    { url = "https://files.pythonhosted.org/packages/43/51/971924b990897360244952cc9e544c06f4fdd4d8aa738cbbbc32d592e055/arcana_agent-1.4.2-py3-none-any.whl", hash = "sha256:3a14152e1a6f1e9ac4924b31ea1a6a9aa5e5ff1654342c2ddeb068698c772c6d", size = 460823 },
 ]
 
 [package.optional-dependencies]
@@ -2074,7 +2075,7 @@ wheels = [
 [[package]]
 name = "roboot"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "arcana-agent", extra = ["all-providers"] },
     { name = "cryptography" },
@@ -2122,7 +2123,7 @@ voice = [
 
 [package.metadata]
 requires-dist = [
-    { name = "arcana-agent", extras = ["all-providers"], specifier = ">=1.0,<2" },
+    { name = "arcana-agent", extras = ["all-providers"], specifier = ">=1.4.2,<2" },
     { name = "cryptography", specifier = ">=42.0" },
     { name = "edge-tts", specifier = ">=6.1" },
     { name = "face-recognition", marker = "extra == 'vision'", specifier = ">=1.3" },

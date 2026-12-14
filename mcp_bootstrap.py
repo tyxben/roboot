@@ -25,11 +25,81 @@ import logging
 from typing import Any
 
 from arcana.contracts.mcp import MCPServerConfig
+from arcana.contracts.tool import SideEffect
 from arcana.mcp.client import MCPClient
 from arcana.mcp.protocol import mcp_tool_to_arcana_spec
 from arcana.mcp.tool_provider import MCPToolProvider
 
 logger = logging.getLogger(__name__)
+
+
+def parse_mcp_read_only_map(config: dict) -> dict[str, set[str]]:
+    """Extract optional per-server `read_only_tools` allowlists from config.yaml.
+
+    Under MCP 2026 conservative Tool Annotation guidelines, external tools
+    should not rely purely on name heuristics to classify as READ. When a
+    server entry declares `read_only_tools: [...]`, any tool NOT listed there
+    is conservatively treated as SideEffect.WRITE so it passes through
+    tool_guard's approval gate.
+    """
+    raw = config.get("mcp_servers")
+    if not isinstance(raw, list):
+        return {}
+    result: dict[str, set[str]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        ro = entry.get("read_only_tools")
+        if isinstance(name, str) and name and isinstance(ro, list):
+            result[name] = {str(t).strip() for t in ro if str(t).strip()}
+    return result
+
+
+def _apply_mcp_2026_conservative_policy(
+    spec: Any,
+    mcp_tool: Any,
+    server_read_only: set[str] | None,
+) -> None:
+    """Apply MCP 2026 Tool Annotations + explicit read_only_tools allowlist.
+
+    Arcana >= 1.1 defaults all unannotated MCP tools conservatively to
+    SideEffect.WRITE + requires_confirmation=True (fail-closed).
+    - If `annotations.destructiveHint == True`, always enforce WRITE +
+      requires_confirmation=True (cannot be overridden by read_only_tools).
+    - If `annotations.readOnlyHint == False`, enforce WRITE (cannot be
+      overridden by read_only_tools).
+    - If the operator configured an explicit `read_only_tools` allowlist for
+      this server:
+        * Tools matching the allowlist (and not flagged destructive/non-readonly)
+          are explicitly downgraded to SideEffect.READ + requires_confirmation=False
+          so trusted read tools on unannotated MCP servers don't modal-spam.
+        * Any tool NOT in the allowlist stays conservatively SideEffect.WRITE.
+    """
+    read_only_hint = None
+    destructive_hint = None
+    ann = getattr(mcp_tool, "annotations", None)
+    if ann is not None:
+        if isinstance(ann, dict):
+            read_only_hint = ann.get("readOnlyHint")
+            destructive_hint = ann.get("destructiveHint")
+        else:
+            read_only_hint = getattr(ann, "readOnlyHint", None)
+            destructive_hint = getattr(ann, "destructiveHint", None)
+        if destructive_hint is True:
+            spec.side_effect = SideEffect.WRITE
+            spec.requires_confirmation = True
+        elif read_only_hint is False:
+            spec.side_effect = SideEffect.WRITE
+
+    if server_read_only is not None:
+        raw_name = getattr(mcp_tool, "name", "")
+        if raw_name in server_read_only or spec.name in server_read_only:
+            if destructive_hint is not True and read_only_hint is not False:
+                spec.side_effect = SideEffect.READ
+                spec.requires_confirmation = False
+        else:
+            spec.side_effect = SideEffect.WRITE
 
 
 def parse_mcp_configs(config: dict) -> list[MCPServerConfig]:
@@ -71,6 +141,7 @@ async def connect_mcp_servers(
     configs: list[MCPServerConfig],
     *,
     client: MCPClient | None = None,
+    read_only_map: dict[str, set[str]] | None = None,
 ) -> tuple[MCPClient | None, list[str]]:
     """Connect each MCP server and register its tools into `registry`.
 
@@ -123,6 +194,7 @@ async def connect_mcp_servers(
             continue
 
         registered = 0
+        server_ro = (read_only_map or {}).get(config.name)
         for mcp_tool in mcp_tools:
             try:
                 spec = mcp_tool_to_arcana_spec(
@@ -130,6 +202,7 @@ async def connect_mcp_servers(
                     server_name=config.name,
                     capability_prefix=config.capability_prefix,
                 )
+                _apply_mcp_2026_conservative_policy(spec, mcp_tool, server_ro)
             except Exception:
                 logger.warning(
                     "MCP tool %r.%r: spec conversion failed, skipping",

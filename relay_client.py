@@ -113,6 +113,9 @@ class RelayClient:
         self.running = False
         # Map of client_id -> Arcana ChatSession
         self.chat_sessions: dict = {}
+        # Per-client lock so overlapping chat turns from the same client
+        # serialize cleanly instead of racing on the same ChatSession.
+        self._client_locks: dict[str, asyncio.Lock] = {}
         # Map of client_id -> chat_store session_id (transcript persistence).
         # Survives daemon restarts indirectly via the on-disk .chat_history.db;
         # the in-memory mapping resets every (re)connect because the Arcana
@@ -155,66 +158,92 @@ class RelayClient:
         """Check if the current token has exceeded its TTL."""
         return time.time() > self.token_created_at + self.token_ttl
 
+    def _schedule_coro(self, coro) -> None:
+        """Schedule a coroutine on the relay's loop safely whether called from
+        the same event loop (single-loop Gateway mode) or another thread."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            coro.close()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            task = asyncio.create_task(coro)
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+
     def rotate_token(self):
         """Generate new session_id and token, forcing a reconnect.
 
-        Safe to call from any thread. The existing auto-reconnect loop in
-        start() will pick up the new credentials after the old WebSocket closes.
+        Safe to call from either the shared event loop or another thread. The
+        existing auto-reconnect loop in start() picks up the new credentials
+        after the old WebSocket closes.
         """
         self.session_id = str(uuid.uuid4())
         self.token = secrets.token_hex(32)
         self.token_created_at = time.time()
         # Clear chat sessions + crypto state: every client must re-handshake.
         self.chat_sessions.clear()
+        self._client_locks.clear()
         self._ciphers.clear()
         self._sessions_subscribed.clear()
         self._history_ids.clear()
         # Close existing WebSocket so the reconnect loop picks up new creds.
-        # Grab a local reference to avoid races, then set self.ws = None so
-        # _send_to_client() stops using the old socket immediately.
         ws = self.ws
         if ws is not None:
             self.ws = None
-            # Schedule ws.close() on the relay's own event loop (which runs
-            # in a separate thread).  This is safe to call from any thread.
-            if self._loop is not None:
-                asyncio.run_coroutine_threadsafe(ws.close(), self._loop)
+            self._schedule_coro(ws.close())
         print("[relay] Token rotated — new pairing URL generated")
 
     def revoke_all(self):
         """Instantly disconnect all remote clients and invalidate current pairing.
 
-        Flow:
-          1. Send {"type":"revoke_all"} to relay DO. The DO broadcasts
-             {"type":"revoked"} to all clients, closes their sockets, and
-             deletes the stored pairing token so no new clients can pair.
-          2. Rotate our own token/session locally -- the old link is dead.
-
-        Safe to call from any thread (the server's FastAPI thread).
+        Sends `revoke_all` and closes the old socket sequentially in a single
+        coroutine so `ws.close()` never races ahead of flushing the revoke frame.
         """
-        ws = self.ws
-        loop = self._loop
-        if ws is not None and loop is not None:
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    ws.send(json.dumps({"type": "revoke_all"})), loop
-                )
-            except Exception as e:
-                print(f"[relay] Failed to send revoke_all: {e}")
-        # Rotate locally -- this also closes the old socket, so even if the
-        # relay didn't receive revoke_all, all clients get dropped.
-        self.rotate_token()
+        old_ws = self.ws
+        self.ws = None
+        # Rotate credentials immediately so pairing_url reflects the fresh link.
+        self.session_id = str(uuid.uuid4())
+        self.token = secrets.token_hex(32)
+        self.token_created_at = time.time()
+        self.chat_sessions.clear()
+        self._client_locks.clear()
+        self._ciphers.clear()
+        self._sessions_subscribed.clear()
+        self._history_ids.clear()
+
+        if old_ws is not None:
+            async def _revoke_and_close():
+                try:
+                    await old_ws.send(json.dumps({"type": "revoke_all"}))
+                except Exception as e:
+                    print(f"[relay] Failed to send revoke_all: {e}")
+                finally:
+                    try:
+                        await old_ws.close()
+                    except Exception:
+                        pass
+
+            self._schedule_coro(_revoke_and_close())
         print("[relay] All remote access revoked")
 
     async def start(self):
         """Start relay connection with auto-reconnect and exponential backoff."""
-        self._loop = asyncio.get_event_loop()
+        self._loop = asyncio.get_running_loop()
         self.running = True
         backoff = 1
         while self.running:
             try:
                 await self._connect()
                 backoff = 1  # Reset on successful connection
+            except asyncio.CancelledError:
+                self.running = False
+                raise
             except Exception as e:
                 print(f"[relay] Connection error: {e}")
                 if self.running:
@@ -241,6 +270,7 @@ class RelayClient:
             # Fresh connection -> drop any leftover per-client crypto state.
             self._ciphers.clear()
             self.chat_sessions.clear()
+            self._client_locks.clear()
             self._sessions_subscribed.clear()
             self._history_ids.clear()
             # Register with relay (plaintext -- daemon_hello isn't whitelisted
@@ -273,6 +303,12 @@ class RelayClient:
                 if self._heartbeat_task is not None:
                     self._heartbeat_task.cancel()
                     self._heartbeat_task = None
+                for t in list(self._handler_tasks):
+                    if not t.done():
+                        t.cancel()
+                self._handler_tasks.clear()
+                if self.ws is ws:
+                    self.ws = None
 
     async def _heartbeat_loop(self, ws):
         """Send periodic pings; close socket if pong not received in time."""
@@ -486,6 +522,7 @@ class RelayClient:
                 )
             elif msg_type == "client_disconnect":
                 self.chat_sessions.pop(client_id, None)
+                self._client_locks.pop(client_id, None)
                 self._ciphers.pop(client_id, None)
                 self._sessions_subscribed.discard(client_id)
                 self._history_ids.pop(client_id, None)
@@ -513,9 +550,10 @@ class RelayClient:
             except Exception as e:
                 print(f"[relay] replay_history failed: {e}")
 
-        self._history_ids[client_id] = await chat_store.create_session(
+        history_id = await chat_store.create_session(
             source="remote", label=client_id
         )
+        self._history_ids[client_id] = history_id
 
         name = self.get_name()
         await self._send_to_client(
@@ -523,6 +561,7 @@ class RelayClient:
             {
                 "type": "response",
                 "content": f"Hey, I'm {name}. Remote relay connection established!",
+                "history_session_id": history_id,
             },
         )
 
@@ -532,36 +571,38 @@ class RelayClient:
         if not user_text:
             return
 
-        session = self.chat_sessions.get(client_id)
-        if not session:
-            personality = self.build_personality()
-            session = self.runtime.create_chat_session(system_prompt=personality)
-            self.chat_sessions[client_id] = session
-        # Lazy-init history id: chat can arrive before client_hello if the
-        # client rushes straight to sending, and rotate_token clears the map.
-        history_id = self._history_ids.get(client_id)
-        if not history_id:
-            history_id = await chat_store.create_session(source="remote", label=client_id)
-            self._history_ids[client_id] = history_id
+        lock = self._client_locks.setdefault(client_id, asyncio.Lock())
+        async with lock:
+            session = self.chat_sessions.get(client_id)
+            if not session:
+                personality = self.build_personality()
+                session = self.runtime.create_chat_session(system_prompt=personality)
+                self.chat_sessions[client_id] = session
+            # Lazy-init history id: chat can arrive before client_hello if the
+            # client rushes straight to sending, and rotate_token clears the map.
+            history_id = self._history_ids.get(client_id)
+            if not history_id:
+                history_id = await chat_store.create_session(source="remote", label=client_id)
+                self._history_ids[client_id] = history_id
 
-        async def send(frame: dict):
-            await self._send_to_client(client_id, frame)
+            async def send(frame: dict):
+                await self._send_to_client(client_id, frame)
 
-        # Tag this turn's origin so any tool approval audit record reflects
-        # that the tool call came in over the relay (vs `local` LAN console).
-        origin_token = tool_guard.current_origin.set("relay")
-        try:
-            await handle_chat(
-                session,
-                user_text,
-                send,
-                include_sessions_on_done=client_id in self._sessions_subscribed,
-                history_session_id=history_id,
-            )
-        finally:
-            tool_guard.current_origin.reset(origin_token)
-        # Layer B: every K turns, fire a background distillation pass.
-        memory.record_turn_and_maybe_distill(history_id, runtime=self.runtime)
+            # Tag this turn's origin so any tool approval audit record reflects
+            # that the tool call came in over the relay (vs `local` LAN console).
+            origin_token = tool_guard.current_origin.set("relay")
+            try:
+                await handle_chat(
+                    session,
+                    user_text,
+                    send,
+                    include_sessions_on_done=client_id in self._sessions_subscribed,
+                    history_session_id=history_id,
+                )
+            finally:
+                tool_guard.current_origin.reset(origin_token)
+            # Layer B: every K turns, fire a background distillation pass.
+            memory.record_turn_and_maybe_distill(history_id, runtime=self.runtime)
 
     async def _on_get_sessions(self, client_id: str):
         """Return the list of iTerm2 Claude Code sessions."""
@@ -750,5 +791,9 @@ class RelayClient:
     def stop(self):
         """Stop the relay connection gracefully."""
         self.running = False
-        if self.ws:
-            asyncio.create_task(self.ws.close())
+        soul_review.unregister_broadcaster(self._broadcast_soul_review)
+        tool_guard.unregister_broadcaster(self._broadcast_tool_approval)
+        ws = self.ws
+        if ws is not None:
+            self.ws = None
+            self._schedule_coro(ws.close())

@@ -14,6 +14,7 @@ import yaml
 import arcana
 import chainlit as cl
 
+import tool_guard
 from tools.shell import shell
 from tools.claude_code import (
     list_sessions,
@@ -46,8 +47,8 @@ def _load_config() -> dict:
 CONFIG = _load_config()
 PROVIDERS = {
     k: v
-    for k, v in CONFIG.get("providers", {}).items()
-    if v and not v.startswith("sk-...")
+    for k, v in (CONFIG.get("providers") or {}).items()
+    if isinstance(v, str) and v and not v.startswith("sk-...")
 }
 PERSONALITY = CONFIG.get("personality", "你是 Roboot，一个简洁友好的 AI 助手。")
 
@@ -67,7 +68,15 @@ def get_runtime() -> arcana.Runtime:
                 default_provider=CONFIG.get("default_provider", "deepseek"),
                 default_model=CONFIG.get("default_model"),
             ),
+            confirmation_handler=tool_guard.confirmation_callback,
         )
+        if _runtime._tool_gateway is not None:
+            try:
+                tool_guard.set_native_tools(
+                    set(_runtime._tool_gateway.registry.list_tools())
+                )
+            except Exception:
+                pass
     return _runtime
 
 

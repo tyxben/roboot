@@ -62,9 +62,9 @@ def runtime():
         tools=[shell],
         budget=arcana.Budget(max_cost_usd=0.01),
         config=arcana.RuntimeConfig(default_provider="deepseek"),
+        confirmation_handler=tool_guard.confirmation_callback,
     )
     assert rt._tool_gateway is not None, "ToolGateway should be created"
-    rt._tool_gateway.confirmation_callback = tool_guard.confirmation_callback
     yield rt
 
 
@@ -179,8 +179,8 @@ async def test_gateway_routes_external_write_tool_to_gate(
         tools=[fake_external_write],
         budget=arcana.Budget(max_cost_usd=0.01),
         config=arcana.RuntimeConfig(default_provider="deepseek"),
+        confirmation_handler=tool_guard.confirmation_callback,
     )
-    rt._tool_gateway.confirmation_callback = tool_guard.confirmation_callback
     # Deliberately do NOT call set_native_tools — an empty native set means an
     # unrecognised write gates (fail-safe), which is exactly the MCP posture.
 

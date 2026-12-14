@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import json
 import logging
 import os
 from pathlib import Path
 
-import subprocess
-
-import tempfile
-
 import yaml
-from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -83,18 +80,48 @@ ALL_TOOLS = [
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Roboot")
-
 STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+CAPTURES_DIR = STATIC_DIR / "captures"
 
 # --- Config & Runtime (created once) ---
 
 _runtime: arcana.Runtime | None = None
+_runtime_budget_day: str | None = None
 _relay_client = None  # Set when relay is enabled
+_relay_task: asyncio.Task | None = None
 _mcp_client = None  # arcana MCPClient, published BEFORE connecting (keep alive)
-_mcp_bootstrap_task = None  # retained so the loop can't GC it; cancelled on shutdown
-_briefing_task = None  # proactive daily-briefing loop; retained + cancelled on shutdown
+_mcp_bootstrap_task: asyncio.Task | None = None  # retained so loop can't GC it
+_briefing_task: asyncio.Task | None = None  # proactive daily-briefing loop
+_self_upgrade_task: asyncio.Task | None = None  # retained + cancelled on shutdown
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    await _start_session_watcher()
+    await _start_self_upgrade_loop()
+    await _start_relay_if_enabled()
+    try:
+        yield
+    finally:
+        await shutdown()
+
+
+app = FastAPI(title="Roboot", lifespan=_lifespan)
+
+
+@app.get("/static/captures/{filename:path}", dependencies=[Depends(require_lan_token)])
+async def serve_capture(filename: str):
+    """Serve webcam/screenshot captures behind LAN token auth (must be
+    registered BEFORE the public `/static` mount so unauthenticated LAN peers
+    cannot fetch private captures)."""
+    root = CAPTURES_DIR.resolve()
+    target = (CAPTURES_DIR / filename).resolve()
+    if not str(target).startswith(str(root) + os.sep) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Capture not found")
+    return FileResponse(target)
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 def _load_config() -> dict:
@@ -110,14 +137,64 @@ def _load_config() -> dict:
     }
 
 
+class DailyBudgetExceededError(RuntimeError):
+    """Raised when the daemon's cumulative daily_budget_usd has been exhausted."""
+
+
+def _reset_daily_budget_if_needed(rt: arcana.Runtime) -> None:
+    """Reset Arcana's cumulative spend counters when the local calendar date
+    rolls over, so `daily_budget_usd` is a genuine daily cap rather than a
+    daemon-lifetime cap.
+
+    Arcana 1.4.2 stores cumulative spend on `rt._total_cost_usd` and
+    `rt._total_tokens_used` (exposed via read-only `rt.budget_used_usd` /
+    `rt.budget_remaining_usd`). Switch to `rt.reset_budget()` once Arcana
+    v1.5.0 exposes the public method.
+    """
+    global _runtime_budget_day
+    today = datetime.date.today().isoformat()
+    if _runtime_budget_day is None:
+        _runtime_budget_day = today
+        return
+    if _runtime_budget_day == today:
+        return
+    _runtime_budget_day = today
+    reset_fn = getattr(rt, "reset_budget", None)
+    if callable(reset_fn):
+        reset_fn()
+    else:
+        if hasattr(rt, "_total_cost_usd"):
+            rt._total_cost_usd = 0.0
+        if hasattr(rt, "_total_tokens_used"):
+            rt._total_tokens_used = 0
+    logger.info("daily budget rollover for %s", today)
+
+
+def _create_budgeted_chat_session(rt: arcana.Runtime, *, system_prompt: str):
+    """Create a ChatSession bounded by the remaining daily budget across
+    sessions. Raises DailyBudgetExceededError if today's budget is exhausted."""
+    _reset_daily_budget_if_needed(rt)
+    rem = getattr(rt, "budget_remaining_usd", None)
+    if rem is not None:
+        if rem <= 0:
+            raise DailyBudgetExceededError(
+                "今日预算已用完，请明日再试或调高 config.yaml 中的 daily_budget_usd。"
+            )
+        return rt.create_chat_session(
+            system_prompt=system_prompt,
+            budget=arcana.Budget(max_cost_usd=rem),
+        )
+    return rt.create_chat_session(system_prompt=system_prompt)
+
+
 def _get_runtime() -> arcana.Runtime:
-    global _runtime
+    global _runtime, _runtime_budget_day
     if _runtime is None:
         config = _load_config()
         providers = {
             k: v
-            for k, v in config.get("providers", {}).items()
-            if v and not v.startswith("sk-...")
+            for k, v in (config.get("providers") or {}).items()
+            if isinstance(v, str) and v and not v.startswith("sk-...")
         }
         _runtime = arcana.Runtime(
             providers=providers,
@@ -127,21 +204,15 @@ def _get_runtime() -> arcana.Runtime:
                 default_provider=config.get("default_provider", "deepseek"),
                 default_model=config.get("default_model"),
             ),
+            confirmation_handler=tool_guard.confirmation_callback,
         )
-        # Wire the approval gate into Arcana. Any tool decorated with
-        # `requires_confirmation=True` (today: `shell`) routes through
-        # tool_guard.confirmation_callback before execution. Touches a
-        # private attribute because Arcana 0.8.x doesn't surface a public
-        # setter; matches the same pragmatic poke we already do in memory.py.
+        _runtime_budget_day = datetime.date.today().isoformat()
+        # Snapshot native tool names so tool_guard's side-effect-first
+        # gating treats only UNKNOWN/external (e.g. MCP) writes as
+        # gate-by-default — native low-risk writes (reminders/todos/notes/
+        # voice) stay AUTO. Must run BEFORE any connect_mcp() so MCP tools
+        # are not captured as native.
         if _runtime._tool_gateway is not None:
-            _runtime._tool_gateway.confirmation_callback = (
-                tool_guard.confirmation_callback
-            )
-            # Snapshot native tool names so tool_guard's side-effect-first
-            # gating treats only UNKNOWN/external (e.g. MCP) writes as
-            # gate-by-default — native low-risk writes (reminders/todos/notes/
-            # voice) stay AUTO. Must run BEFORE any connect_mcp() so MCP tools
-            # are not captured as native.
             try:
                 tool_guard.set_native_tools(
                     set(_runtime._tool_gateway.registry.list_tools())
@@ -150,6 +221,8 @@ def _get_runtime() -> arcana.Runtime:
                 logger.warning(
                     "tool_guard: native-tool snapshot failed", exc_info=True
                 )
+    else:
+        _reset_daily_budget_if_needed(_runtime)
     return _runtime
 
 
@@ -412,6 +485,48 @@ async def api_filevault_status():
     return await fv.check()
 
 
+@app.get("/healthz")
+async def healthz():
+    """Lightweight liveness/readiness endpoint for desktop wrapper & monitors."""
+    return {
+        "status": "ok",
+        "in_flight": _chat_in_flight,
+        "relay_connected": bool(_relay_client and getattr(_relay_client, "ws", None)),
+    }
+
+
+@app.post("/api/hooks/claude-code", dependencies=[Depends(require_lan_token)])
+async def api_claude_code_hook(payload: dict):
+    """Receive Claude Code native Hook events (Notification / Stop /
+    PermissionRequest / PreToolUse) and push instant real-time notifications
+    to all connected consoles + paired mobile clients — eliminating 5s iTerm2
+    polling lag when hooks are configured in ~/.claude/settings.json."""
+    event = str(payload.get("hook_event_name") or payload.get("event") or "Notification")
+    cwd = str(payload.get("cwd") or "")
+    project = Path(cwd).name if cwd else str(payload.get("project") or "Claude Code")
+    tool_name = str(payload.get("tool_name") or "")
+    message = str(
+        payload.get("message")
+        or payload.get("title")
+        or payload.get("notification")
+        or (f"请求执行 {tool_name}" if tool_name else event)
+    ).strip()[:200]
+    session_id = str(payload.get("session_id") or "")
+
+    icon = "🛑" if event == "Stop" else "🔔"
+    frame = {
+        "type": "notify",
+        "kind": "claude_hook",
+        "event": event,
+        "session_id": session_id,
+        "project": project,
+        "prompt_line": message,
+        "text": f"{icon} {project} ({event}): {message}",
+    }
+    sent = await _broadcast_frame(frame)
+    return {"ok": True, "delivered": sent}
+
+
 @app.post("/api/chat-history-wipe", dependencies=[Depends(require_lan_token)])
 async def api_chat_history_wipe():
     """Drop every chat session + message from `.chat_history.db` and VACUUM
@@ -441,7 +556,13 @@ async def websocket_endpoint(ws: WebSocket):
     # Build personality fresh from soul.md each session
     sessions_summary = await summarize_sessions()
     personality = build_personality(channel="web", sessions_summary=sessions_summary)
-    session = runtime.create_chat_session(system_prompt=personality)
+    try:
+        session = _create_budgeted_chat_session(runtime, system_prompt=personality)
+    except DailyBudgetExceededError as e:
+        await ws.send_json({"type": "error", "content": str(e)})
+        await ws.close(code=1008)
+        _active_ws_clients.discard(ws)
+        return
     # Layer A: if this is a reconnect carrying a prior history_session_id,
     # replay the last few turns so the agent doesn't greet the user as if
     # they never met. New connections (no prior id) get a fresh row.
@@ -449,7 +570,22 @@ async def websocket_endpoint(ws: WebSocket):
     history_session_id = await chat_store.create_session(source="local")
 
     name = get_name()
-    await ws.send_json({"type": "response", "content": f"Hey，我是 {name}。有什么事？"})
+    await ws.send_json(
+        {
+            "type": "response",
+            "content": f"Hey，我是 {name}。有什么事？",
+            "history_session_id": history_session_id,
+        }
+    )
+
+    # Flush any proactive briefings saved while no console was connected.
+    try:
+        import proactive
+
+        for missed in await asyncio.to_thread(proactive.drain_inbox):
+            await ws.send_json(missed)
+    except Exception:
+        logger.debug("proactive inbox drain failed", exc_info=True)
 
     # Reader/runner split: the WS receive loop must keep pumping while a
     # chat turn is in-flight, otherwise tool_approval/soul_review decision
@@ -466,6 +602,16 @@ async def websocket_endpoint(ws: WebSocket):
             _chat_in_flight += 1
             origin_token = tool_guard.current_origin.set("local")
             try:
+                _reset_daily_budget_if_needed(runtime)
+                rem = getattr(runtime, "budget_remaining_usd", None)
+                if rem is not None and rem <= 0:
+                    await ws.send_json(
+                        {
+                            "type": "error",
+                            "content": "今日预算已用完，请明日再试或调高 config.yaml 中的 daily_budget_usd。",
+                        }
+                    )
+                    continue
                 await handle_chat(
                     session,
                     user_text,
@@ -487,7 +633,13 @@ async def websocket_endpoint(ws: WebSocket):
     try:
         while True:
             data = await ws.receive_text()
-            msg = json.loads(data)
+            try:
+                msg = json.loads(data)
+            except json.JSONDecodeError:
+                await ws.send_json({"type": "error", "content": "无效的 JSON 消息"})
+                continue
+            if not isinstance(msg, dict):
+                continue
             # soul_review decisions arrive out-of-band from chat turns;
             # resolve the pending future and move on (stale req_ids are
             # fine — user may have clicked after the timeout fired).
@@ -527,41 +679,19 @@ async def websocket_endpoint(ws: WebSocket):
         _active_ws_clients.discard(ws)
 
 
-async def _broadcast_waiting_notification(payload: dict) -> None:
-    """Session-watcher subscriber: push a notify frame to every active console.
-
-    Also forwards to connected relay clients when the relay is running, so
-    remote consoles get the same proactive heads-up as local ones.
-    """
-    text = f"🔔 Session {payload.get('project', '?')}: {payload.get('prompt_line', '')}"
-    frame = {
-        "type": "notify",
-        "text": text,
-        "session_id": payload.get("session_id"),
-        "project": payload.get("project"),
-        "prompt_line": payload.get("prompt_line"),
-    }
-    # Local web console sockets.
+async def _broadcast_local_ws(frame: dict) -> int:
+    """Fan `frame` out to every active local web-console WebSocket."""
+    sent = 0
     dead: list[WebSocket] = []
     for client_ws in list(_active_ws_clients):
         try:
             await client_ws.send_json(frame)
+            sent += 1
         except Exception:
             dead.append(client_ws)
     for client_ws in dead:
         _active_ws_clients.discard(client_ws)
-
-    # Relay-connected mobile clients. The relay client lives in a separate
-    # thread with its own event loop; hop the coroutine onto it.
-    global _relay_client
-    relay = _relay_client
-    if relay is not None and getattr(relay, "_loop", None) is not None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _relay_broadcast(relay, frame), relay._loop
-            )
-        except Exception:
-            pass
+    return sent
 
 
 async def _relay_broadcast(relay, frame: dict) -> None:
@@ -573,103 +703,82 @@ async def _relay_broadcast(relay, frame: dict) -> None:
             pass
 
 
-async def _broadcast_soul_review(frame: dict) -> None:
-    """soul_review broadcaster for local LAN consoles. Mirrors the fan-out
-    pattern used by `_broadcast_waiting_notification`."""
-    dead: list[WebSocket] = []
-    for client_ws in list(_active_ws_clients):
-        try:
-            await client_ws.send_json(frame)
-        except Exception:
-            dead.append(client_ws)
-    for client_ws in dead:
-        _active_ws_clients.discard(client_ws)
+async def _forward_to_relay(frame: dict, *, sessions_only: bool = False) -> int:
+    """Best-effort push to paired mobile clients via the relay.
 
-
-async def _broadcast_tool_approval(frame: dict) -> None:
-    """tool_guard broadcaster for local LAN consoles. Same fan-out shape as
-    `_broadcast_soul_review`; also forwards to paired relay clients so
-    every connected surface sees the same approval modal."""
-    dead: list[WebSocket] = []
-    for client_ws in list(_active_ws_clients):
-        try:
-            await client_ws.send_json(frame)
-        except Exception:
-            dead.append(client_ws)
-    for client_ws in dead:
-        _active_ws_clients.discard(client_ws)
-    # Forward to paired mobile clients via the relay (best-effort).
-    global _relay_client
-    relay = _relay_client
-    if relay is not None and getattr(relay, "_loop", None) is not None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _relay_broadcast(relay, frame), relay._loop
-            )
-        except Exception:
-            pass
-
-
-async def _broadcast_sessions_changed() -> None:
-    """Push a content-free `sessions_changed` frame to every active console
-    so the frontend re-fetches via its existing `loadSessions()` path.
-
-    Mirrors the fan-out shape of `_broadcast_waiting_notification`: snapshot
-    the WS set, isolate per-client failures, forward to relay clients via
-    their event loop. Sending the bare type keeps the wire payload tiny and
-    avoids duplicating the canonical session list (the GET endpoint stays
-    the source of truth).
+    In single-loop Gateway mode (default), `_relay_client` runs on the same
+    event loop as FastAPI so we await directly; if a test or custom host runs
+    it on another loop, we fall back to `run_coroutine_threadsafe`.
     """
-    frame = {"type": "sessions_changed"}
-    dead: list[WebSocket] = []
-    for client_ws in list(_active_ws_clients):
-        try:
-            await client_ws.send_json(frame)
-        except Exception:
-            dead.append(client_ws)
-    for client_ws in dead:
-        _active_ws_clients.discard(client_ws)
-    # Forward to paired mobile clients via the relay (best-effort).
-    global _relay_client
     relay = _relay_client
-    if relay is not None and getattr(relay, "_loop", None) is not None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                relay._broadcast_sessions_changed(frame), relay._loop
-            )
-        except Exception:
-            pass
+    if relay is None:
+        return 0
+    if sessions_only:
+        if not getattr(relay, "_sessions_subscribed", None):
+            return 0
+        coro = relay._broadcast_sessions_changed(frame)
+    else:
+        if not getattr(relay, "_ciphers", None):
+            return 0
+        coro = _relay_broadcast(relay, frame)
+
+    relay_loop = getattr(relay, "_loop", None)
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+
+    try:
+        if relay_loop is None or relay_loop is running:
+            await coro
+        else:
+            asyncio.run_coroutine_threadsafe(coro, relay_loop)
+        return 1
+    except Exception:
+        coro.close()
+        return 0
 
 
 async def _broadcast_frame(frame: dict) -> int:
     """Fan a single frame out to every connected daemon surface (local WS +
-    paired relay); returns how many it reached. The proactive briefing uses
-    this as its `send` callback so a brief streams to whoever's connected,
-    exactly like a normal agent turn. Mirrors `_deliver_reminder`'s fan-out."""
-    sent = 0
-    dead: list[WebSocket] = []
-    for client_ws in list(_active_ws_clients):
-        try:
-            await client_ws.send_json(frame)
-            sent += 1
-        except Exception:
-            dead.append(client_ws)
-    for client_ws in dead:
-        _active_ws_clients.discard(client_ws)
-    relay = _relay_client
-    if (
-        relay is not None
-        and getattr(relay, "_loop", None) is not None
-        and getattr(relay, "_ciphers", None)
-    ):
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _relay_broadcast(relay, frame), relay._loop
-            )
-            sent += 1
-        except Exception:
-            pass
+    paired relay); returns how many surfaces it reached."""
+    sent = await _broadcast_local_ws(frame)
+    sent += await _forward_to_relay(frame)
     return sent
+
+
+async def _broadcast_waiting_notification(payload: dict) -> None:
+    """Session-watcher subscriber: push a notify frame to every active console
+    and paired relay client."""
+    text = f"🔔 Session {payload.get('project', '?')}: {payload.get('prompt_line', '')}"
+    frame = {
+        "type": "notify",
+        "text": text,
+        "session_id": payload.get("session_id"),
+        "project": payload.get("project"),
+        "prompt_line": payload.get("prompt_line"),
+    }
+    await _broadcast_frame(frame)
+
+
+async def _broadcast_soul_review(frame: dict) -> None:
+    """soul_review broadcaster for local LAN consoles. (RelayClient registers
+    its own broadcaster on the shared event loop — no duplicate forwarding.)"""
+    await _broadcast_local_ws(frame)
+
+
+async def _broadcast_tool_approval(frame: dict) -> None:
+    """tool_guard broadcaster for local LAN consoles. (RelayClient registers
+    its own broadcaster on the shared event loop — no duplicate modals.)"""
+    await _broadcast_local_ws(frame)
+
+
+async def _broadcast_sessions_changed() -> None:
+    """Push a content-free `sessions_changed` frame to active consoles and
+    subscribed relay clients."""
+    frame = {"type": "sessions_changed"}
+    await _broadcast_local_ws(frame)
+    await _forward_to_relay(frame, sessions_only=True)
 
 
 def _register_soul_review_broadcaster() -> None:
@@ -686,45 +795,16 @@ def _register_tool_guard_broadcaster() -> None:
 async def _deliver_reminder(reminder: dict) -> bool:
     """Scheduler delivery for the daemon's surfaces (local consoles + relay).
 
-    The dispatcher (started below) owns origins {local, relay, ""}; Telegram
-    reminders are delivered by the bot's own dispatcher. Reuses the same
-    local-WS + relay fan-out shape as _broadcast_waiting_notification.
-
-    Returns True if the reminder reached at least one surface — the dispatcher
-    uses this to decide whether to consume the reminder or retry later (so a
-    reminder set from a now-closed tab isn't silently dropped)."""
+    Returns True if the reminder reached at least one surface."""
     frame = {
         "type": "notify",
         "kind": "reminder",
         "reminder_id": reminder.get("id"),
         "text": f"⏰ 提醒: {reminder.get('text', '')}",
     }
-    sent = 0
-    dead: list[WebSocket] = []
-    for client_ws in list(_active_ws_clients):
-        try:
-            await client_ws.send_json(frame)
-            sent += 1
-        except Exception:
-            dead.append(client_ws)
-    for client_ws in dead:
-        _active_ws_clients.discard(client_ws)
-    relay = _relay_client
-    if relay is not None and getattr(relay, "_loop", None) is not None:
-        # Only count the relay as a surface if a client is actually paired
-        # (a derived cipher exists); the push itself is fire-and-forget.
-        if getattr(relay, "_ciphers", None):
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    _relay_broadcast(relay, frame), relay._loop
-                )
-                sent += 1
-            except Exception:
-                pass
-    return sent > 0
+    return (await _broadcast_frame(frame)) > 0
 
 
-@app.on_event("startup")
 async def _start_session_watcher():
     _session_watcher.subscribe(_broadcast_waiting_notification)
     _session_watcher.subscribe_sessions_changed(_broadcast_sessions_changed)
@@ -742,10 +822,13 @@ async def _start_session_watcher():
 
     config = _load_config()
     mcp_configs = mcp_bootstrap.parse_mcp_configs(config)
+    mcp_ro_map = mcp_bootstrap.parse_mcp_read_only_map(config)
     if mcp_configs:
         # Retain the task handle: an unreferenced task can be GC-cancelled on
         # 3.11, and shutdown needs something to cancel/await.
-        _mcp_bootstrap_task = asyncio.create_task(_bootstrap_mcp(mcp_configs))
+        _mcp_bootstrap_task = asyncio.create_task(
+            _bootstrap_mcp(mcp_configs, read_only_map=mcp_ro_map)
+        )
 
     # Proactive daily briefing (opt-in). Runs a read-only autonomous agent turn
     # at a set local time and pushes the result to connected surfaces. Off
@@ -771,7 +854,7 @@ async def _start_session_watcher():
         logger.info("proactive briefing scheduled daily at %s", hhmm)
 
 
-async def _bootstrap_mcp(configs) -> None:
+async def _bootstrap_mcp(configs, read_only_map=None) -> None:
     """Connect MCP servers into the (already-built) runtime registry.
 
     Runs after `_get_runtime()` so the native-tool snapshot is taken BEFORE any
@@ -789,7 +872,10 @@ async def _bootstrap_mcp(configs) -> None:
     _mcp_client = MCPClient()
     try:
         _, connected = await mcp_bootstrap.connect_mcp_servers(
-            rt._tool_gateway.registry, configs, client=_mcp_client
+            rt._tool_gateway.registry,
+            configs,
+            client=_mcp_client,
+            read_only_map=read_only_map,
         )
     except Exception:
         logger.warning("MCP bootstrap failed", exc_info=True)
@@ -798,7 +884,51 @@ async def _bootstrap_mcp(configs) -> None:
         logger.info("MCP servers connected: %s", ", ".join(connected))
 
 
-@app.on_event("startup")
+def _ensure_relay_client():
+    """Instantiate `_relay_client` once if relay is enabled in config.yaml."""
+    global _relay_client
+    if _relay_client is not None:
+        return _relay_client
+    config = _load_config()
+    relay_config = config.get("remote_access") or {}
+    relay_method = relay_config.get("method", "none")
+    relay_enabled = (
+        relay_method in ("official_relay", "custom_relay")
+        or (relay_config.get("relay") or {}).get("enabled", False)
+    )
+    if not relay_enabled:
+        return None
+    relay_url = (relay_config.get("relay") or {}).get(
+        "endpoint", "wss://relay.coordbound.com"
+    )
+    from relay_client import RelayClient
+
+    _relay_client = RelayClient(
+        relay_url=relay_url,
+        runtime=_get_runtime(),
+        build_personality=lambda: build_personality(channel="web"),
+        get_name=get_name,
+    )
+    return _relay_client
+
+
+async def _start_relay_if_enabled() -> None:
+    """Run RelayClient on FastAPI's MAIN event loop (single-loop Gateway).
+
+    Eliminates cross-thread event-loop corruption on tool_guard, soul_review,
+    iterm_bridge, scheduler, and MCP stdio transports — and works identically
+    whether started via `python server.py` or `uvicorn server:app`.
+    """
+    global _relay_task
+    relay = _ensure_relay_client()
+    if relay is None:
+        return
+    if _relay_task is not None and not _relay_task.done():
+        return
+    _relay_task = asyncio.create_task(relay.start())
+    logger.info("RelayClient started on main event loop")
+
+
 async def _start_self_upgrade_loop():
     """Opt-in code self-upgrade loop.
 
@@ -806,38 +936,54 @@ async def _start_self_upgrade_loop():
     auto-pull. See ``self_upgrade.py`` for the full rationale and
     failure-handling contract.
     """
+    global _self_upgrade_task
     if os.environ.get("ROBOOT_AUTO_UPGRADE") == "1":
         from self_upgrade import run_upgrade_loop
 
-        asyncio.create_task(run_upgrade_loop(app))
+        _self_upgrade_task = asyncio.create_task(run_upgrade_loop(app))
 
 
-@app.on_event("shutdown")
 async def shutdown():
-    global _runtime, _mcp_client, _mcp_bootstrap_task, _briefing_task
-    if _briefing_task is not None:
-        _briefing_task.cancel()
+    global _runtime, _mcp_client, _mcp_bootstrap_task, _briefing_task, _self_upgrade_task, _relay_task, _relay_client
+    for task_name in ("_briefing_task", "_self_upgrade_task", "_mcp_bootstrap_task"):
+        t = globals().get(task_name)
+        if t is not None:
+            t.cancel()
+            try:
+                await t
+            except BaseException:
+                pass
+            globals()[task_name] = None
+    if _relay_client is not None:
         try:
-            await _briefing_task
+            _relay_client.stop()
+        except Exception:
+            logger.warning("relay stop failed", exc_info=True)
+    if _relay_task is not None:
+        _relay_task.cancel()
+        try:
+            await _relay_task
         except BaseException:
             pass
-        _briefing_task = None
-    # Stop any in-flight MCP bootstrap first so it can't register more after we
-    # tear down; then disconnect everything that connected so far. Publishing
-    # _mcp_client before connecting means disconnect_all() reaches partial state.
-    if _mcp_bootstrap_task is not None:
-        _mcp_bootstrap_task.cancel()
-        try:
-            await _mcp_bootstrap_task
-        except BaseException:
-            pass
-        _mcp_bootstrap_task = None
+        _relay_task = None
+    try:
+        await _session_watcher.stop()
+    except Exception:
+        logger.warning("session_watcher stop failed", exc_info=True)
+    try:
+        await _scheduler.stop_dispatcher()
+    except Exception:
+        logger.warning("scheduler stop_dispatcher failed", exc_info=True)
     if _mcp_client is not None:
         try:
             await _mcp_client.disconnect_all()
         except Exception:
             logger.warning("MCP disconnect_all failed", exc_info=True)
         _mcp_client = None
+    try:
+        await bridge.close()
+    except Exception:
+        logger.warning("iterm_bridge close failed", exc_info=True)
     if _runtime:
         await _runtime.close()
         _runtime = None
@@ -902,32 +1048,11 @@ if __name__ == "__main__":
     else:
         print("\n⚠️  No network interface detected (localhost only)")
 
-    # Optional: Connect to relay for remote access
-    config = _load_config()
-    relay_config = config.get("remote_access", {})
-    relay_method = relay_config.get("method", "none")
-    relay_enabled = (
-        relay_method in ("official_relay", "custom_relay")
-        or relay_config.get("relay", {}).get("enabled", False)
-    )
-
-    if relay_enabled:
-        relay_url = relay_config.get("relay", {}).get(
-            "endpoint", "wss://relay.coordbound.com"
-        )
-
-        from relay_client import RelayClient
-
-        relay = RelayClient(
-            relay_url=relay_url,
-            runtime=_get_runtime(),
-            # Remote clients reach the relay via the mobile web console, so
-            # "web" is still the right channel label here.
-            build_personality=lambda: build_personality(channel="web"),
-            get_name=get_name,
-        )
-        _relay_client = relay
-
+    # Optional: Pre-create relay client so we can print the pairing QR in the
+    # startup banner. The actual WebSocket task starts inside FastAPI's lifespan
+    # on the MAIN event loop (no separate relay thread!).
+    relay = _ensure_relay_client()
+    if relay is not None:
         pairing_url = relay.pairing_url
         print(f"\n\U0001F30D Remote access (relay):")
         print(f"   {pairing_url}")
@@ -937,18 +1062,7 @@ if __name__ == "__main__":
             print(qr_ascii)
         except Exception:
             pass
-
-        # Start relay in a background thread with its own event loop
-        import threading
-
-        def _run_relay():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(relay.start())
-
-        relay_thread = threading.Thread(target=_run_relay, daemon=True)
-        relay_thread.start()
-        print("\n\u2705 Relay started -- remote access enabled")
+        print("\n\u2705 Relay configured -- will connect on main event loop")
 
     print("\n" + "=" * 60 + "\n")
 

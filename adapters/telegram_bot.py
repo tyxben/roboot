@@ -130,7 +130,14 @@ def _load_config() -> dict:
 
 CONFIG = _load_config()
 
-LOCAL_SERVER = "https://localhost:8765"
+def _local_server_url() -> str:
+    cert = Path(__file__).parent.parent / "certs" / "cert.pem"
+    key = Path(__file__).parent.parent / "certs" / "key.pem"
+    scheme = "https" if (cert.exists() and key.exists()) else "http"
+    return f"{scheme}://localhost:8765"
+
+
+LOCAL_SERVER = _local_server_url()
 
 # --- Arcana Runtime ---
 
@@ -149,8 +156,8 @@ def _get_runtime() -> arcana.Runtime:
     if _runtime is None:
         providers = {
             k: v
-            for k, v in CONFIG.get("providers", {}).items()
-            if v and not v.startswith("sk-...")
+            for k, v in (CONFIG.get("providers") or {}).items()
+            if isinstance(v, str) and v and not v.startswith("sk-...")
         }
         _runtime = arcana.Runtime(
             providers=providers,
@@ -160,18 +167,12 @@ def _get_runtime() -> arcana.Runtime:
                 default_provider=CONFIG.get("default_provider", "deepseek"),
                 default_model=CONFIG.get("default_model"),
             ),
+            confirmation_handler=tool_guard.confirmation_callback,
         )
-        # Wire the approval gate. Same private-attribute poke as server.py:
-        # Arcana 0.8.x has no public setter. Without this, Telegram-driven
-        # `run_command` calls bypass the gate entirely (D2 only wired the
-        # daemon's runtime).
+        # Snapshot native tool names (see server.py for rationale): only
+        # UNKNOWN/external writes gate by default; native low-risk writes
+        # stay AUTO. Run before any connect_mcp().
         if _runtime._tool_gateway is not None:
-            _runtime._tool_gateway.confirmation_callback = (
-                tool_guard.confirmation_callback
-            )
-            # Snapshot native tool names (see server.py for rationale): only
-            # UNKNOWN/external writes gate by default; native low-risk writes
-            # stay AUTO. Run before any connect_mcp().
             try:
                 tool_guard.set_native_tools(
                     set(_runtime._tool_gateway.registry.list_tools())
@@ -195,10 +196,22 @@ async def _build_telegram_personality() -> str:
 
 
 def _is_allowed(user_id: int) -> bool:
-    """Check if this Telegram user is allowed to use the bot."""
-    allowed = CONFIG.get("telegram", {}).get("allowed_users", [])
+    """Check if this Telegram user is allowed to use the bot.
+
+    Fails CLOSED when `telegram.allowed_users` is empty so a fresh config
+    cannot accidentally expose shell/iTerm2 control to every Telegram user
+    worldwide. Set ROBOOT_TELEGRAM_ALLOW_ALL=1 only if you intentionally want
+    an open bot.
+    """
+    allowed = (CONFIG.get("telegram") or {}).get("allowed_users") or []
     if not allowed:
-        return True  # No restriction if not configured
+        if os.environ.get("ROBOOT_TELEGRAM_ALLOW_ALL") == "1":
+            return True
+        logger.warning(
+            "Telegram access denied for user %s: telegram.allowed_users is empty",
+            user_id,
+        )
+        return False
     return user_id in allowed
 
 
@@ -446,12 +459,15 @@ async def _render_session_view(query, session_id: str, project: str, prefix_html
 
     text = (prefix_html + body) if prefix_html else body
     if len(text) > 4000:
-        # Truncate the prefix, never the body (body already fits and has
-        # balanced <pre> tags).
+        # Truncate the prefix, never slice inside body's <pre>...</pre>.
         if len(body) <= 4000:
             text = body
         else:
-            text = text[:4000]
+            # Keep balanced closing </pre> if body itself somehow exceeded 4000.
+            cut = body[:3980]
+            if "<pre>" in cut and "</pre>" not in cut:
+                cut += "\n…</pre>"
+            text = cut
 
     if not await _safe_reply(query, text, reply_markup=keyboard, edit=True):
         await _safe_reply(query.message, text, reply_markup=keyboard)
@@ -467,9 +483,17 @@ async def callback_handler(update: Update, context) -> None:
         await query.answer("未授权")
         return
 
-    await query.answer()  # Acknowledge the callback
-
     data = query.data
+    # Acknowledge callback ONLY after cross-user alert branches have had their
+    # chance to answer with show_alert=True (Telegram drops a second answer()).
+    if not (
+        data.startswith("tool_ok:")
+        or data.startswith("tool_no:")
+        or data.startswith("soul_ok:")
+        or data.startswith("soul_no:")
+    ):
+        await query.answer()
+
     from iterm_bridge import bridge
 
     # --- View session ---
@@ -630,6 +654,7 @@ async def callback_handler(update: Update, context) -> None:
         if owner is not None and owner != user_id:
             await query.answer("这不是你的批准请求", show_alert=True)
             return
+        await query.answer()
         resolved = tool_guard.resolve_decision(req_id, approved)
         _pending_owner.pop(req_id, None)
         if not resolved:
@@ -657,6 +682,7 @@ async def callback_handler(update: Update, context) -> None:
         if owner is not None and owner != user_id:
             await query.answer("这不是你的审核请求", show_alert=True)
             return
+        await query.answer()
         resolved = soul_review.resolve_decision(req_id, approved)
         _pending_soul_owner.pop(req_id, None)
         if not resolved:
@@ -699,7 +725,7 @@ async def cmd_remote(update: Update, context) -> None:
         await update.message.reply_text(
             "远程中继未启用。\n\n"
             "请在 config.yaml 中配置 remote_access 并重启 server.py:\n\n"
-            "```yaml\nremote_access:\n  method: official_relay\n  relay:\n    enabled: true\n```",
+            "<pre><code>remote_access:\n  method: official_relay\n  relay:\n    enabled: true</code></pre>",
             parse_mode="HTML",
         )
 
@@ -752,7 +778,7 @@ async def cmd_screenshot(update: Update, context) -> None:
     await update.message.reply_text("截屏中...")
     from tools.vision import _capture_screenshot
 
-    img = _capture_screenshot()
+    img = await asyncio.to_thread(_capture_screenshot)
     if img:
         await update.message.reply_photo(photo=img, caption="当前桌面")
     else:
@@ -911,8 +937,11 @@ async def handle_voice(update: Update, context) -> None:
     if not voice:
         return
 
+    import tempfile
+
     file = await voice.get_file()
-    ogg_path = f"/tmp/roboot_voice_{user_id}.ogg"
+    fd, ogg_path = tempfile.mkstemp(prefix=f"roboot_voice_{user_id}_", suffix=".ogg")
+    os.close(fd)
     await file.download_to_drive(ogg_path)
 
     try:
@@ -941,11 +970,16 @@ async def handle_voice(update: Update, context) -> None:
         # Keep a log line for debugging.
         logger.info("voice transcript (user=%s): %s", user_id, text)
 
-        # Awaiting-command: treat the transcript as terminal input for the
-        # currently-selected session, same as a typed command.
+        # Awaiting-command: send the transcript directly to the selected session
+        # (never mutate immutable PTB Message.text!).
         if _user_session_state.get(user_id, {}).get("awaiting_command"):
-            update.message.text = text
-            await handle_message(update, context)
+            session_id = _user_session_state[user_id].get("session_id")
+            _user_session_state[user_id]["awaiting_command"] = False
+            if session_id:
+                from iterm_bridge import bridge
+
+                await bridge.send_text(session_id, text)
+                await update.message.reply_text(f"已发送语音指令到会话: {text[:200]}")
             return
 
         try:
