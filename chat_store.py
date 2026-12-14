@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -34,6 +35,8 @@ from pathlib import Path
 
 DB_PATH = Path(__file__).parent / ".chat_history.db"
 RETENTION_DAYS = int(os.environ.get("ROBOOT_CHAT_RETENTION_DAYS", "30"))
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
 
 _INIT_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -90,15 +93,29 @@ CREATE TABLE IF NOT EXISTS fts_meta (key TEXT PRIMARY KEY, value TEXT);
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, isolation_level=None)  # autocommit
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    # The one-time FTS rebuild below briefly holds the writer lock; without an
-    # explicit busy_timeout a concurrent record_user/record_assistant could
-    # hit "database is locked". Match the scheduler/todos stores.
+    db_path = Path(DB_PATH)
+    resolved = str(db_path.resolve())
+    try:
+        ino = db_path.stat().st_ino
+    except FileNotFoundError:
+        ino = -1
+    conn = sqlite3.connect(db_path, isolation_level=None)  # autocommit
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(_INIT_SQL)
-    _backfill_fts(conn)
+    if ino == -1:
+        try:
+            ino = db_path.stat().st_ino
+        except OSError:
+            ino = -1
+    cache_key = (resolved, ino)
+    if ino == -1 or cache_key not in _INITIALIZED_DBS:
+        with _INIT_LOCK:
+            if ino == -1 or cache_key not in _INITIALIZED_DBS:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_INIT_SQL)
+                _backfill_fts(conn)
+                if ino != -1:
+                    _INITIALIZED_DBS.add(cache_key)
     return conn
 
 
@@ -133,7 +150,7 @@ def _purge_old(conn: sqlite3.Connection) -> None:
 def _create_session_sync(source: str, label: str | None) -> str:
     session_id = str(uuid.uuid4())
     now = time.time()
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         _purge_old(conn)
         conn.execute(
             "INSERT INTO sessions(session_id, source, label, created_at, updated_at)"
@@ -145,7 +162,7 @@ def _create_session_sync(source: str, label: str | None) -> str:
 
 def _record_sync(session_id: str, role: str, content: str, tools_used: int) -> None:
     now = time.time()
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         conn.execute(
             "INSERT INTO messages(session_id, role, content, tools_used, created_at)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -158,7 +175,7 @@ def _record_sync(session_id: str, role: str, content: str, tools_used: int) -> N
 
 
 def _list_messages_sync(session_id: str, limit: int) -> list[dict]:
-    with _connect() as conn:
+    with closing(_connect()) as conn:
         rows = conn.execute(
             """SELECT role, content, tools_used, created_at FROM messages
                WHERE session_id=? ORDER BY created_at DESC LIMIT ?""",
@@ -202,11 +219,6 @@ def _search_sync(
     if not q:
         return []
     limit = max(1, min(int(limit or 10), 50))
-    # Scope to the caller's surface (and, for Telegram, their user). Sessions
-    # are stamped source='local'/'remote'/'telegram' + label=client_id/user_id;
-    # WITHOUT this WHERE the search spans every surface and every user — a
-    # Telegram user (or a prompt-injected agent) could read the console owner's
-    # and other users' private transcripts. NULL source = unscoped (internal).
     scope_sql = ""
     scope_args: tuple = ()
     if source is not None:
@@ -215,12 +227,11 @@ def _search_sync(
         if label is not None:
             scope_sql += " AND s.label = ?"
             scope_args = (source, label)
-    with closing(_connect()) as conn:
+
+    def _run_query(conn: sqlite3.Connection) -> list[dict]:
         # >=3 chars → trigram FTS (relevance-ranked, with snippet). <3 chars →
         # LIKE substring (trigram can't match a query shorter than one trigram).
         if len(q) >= 3:
-            # Quote as a single FTS5 phrase so the query text can never be
-            # interpreted as FTS operators (", *, OR, NEAR, column filters).
             phrase = '"' + q.replace('"', '""') + '"'
             rows = conn.execute(
                 f"""SELECT m.session_id, m.role, m.created_at,
@@ -255,6 +266,16 @@ def _search_sync(
             }
             for r in rows
         ]
+
+    with closing(_connect()) as conn:
+        try:
+            return _run_query(conn)
+        except sqlite3.OperationalError:
+            # Self-heal if FTS objects were dropped or DB predated FTS schema.
+            with _INIT_LOCK:
+                conn.executescript(_INIT_SQL)
+                _backfill_fts(conn)
+            return _run_query(conn)
 
 
 async def search_messages(

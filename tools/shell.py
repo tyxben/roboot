@@ -12,9 +12,46 @@ ToolError to the agent and this function never runs.
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import subprocess
 
 import arcana
+
+SHELL_TIMEOUT_S = 30.0
+MAX_CAPTURE_BYTES = 256 * 1024  # Cap RAM per stream before draining
+
+
+async def _read_bounded(stream: asyncio.StreamReader | None, cap: int) -> bytes:
+    """Read up to `cap` bytes from a subprocess stream while draining any tail."""
+    if stream is None:
+        return b""
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        remaining = cap - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+    return bytes(buf)
+
+
+async def _terminate_proc_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill the timed-out subprocess (and its process group if started in a new session)."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+    except Exception:
+        pass
 
 
 @arcana.tool(
@@ -31,16 +68,37 @@ import arcana
 )
 async def shell(command: str) -> str:
     """在用户的 Mac 终端执行 shell 命令。"""
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_shell(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-        output = (stdout or b"").decode() + (stderr or b"").decode()
+
+        async def _collect() -> tuple[bytes, bytes]:
+            out, err = await asyncio.gather(
+                _read_bounded(proc.stdout, MAX_CAPTURE_BYTES),
+                _read_bounded(proc.stderr, MAX_CAPTURE_BYTES),
+            )
+            await proc.wait()
+            return out, err
+
+        stdout, stderr = await asyncio.wait_for(_collect(), timeout=SHELL_TIMEOUT_S)
+        output = stdout.decode("utf-8", errors="replace") + stderr.decode(
+            "utf-8", errors="replace"
+        )
         return output[:4000] or "(无输出)"
     except asyncio.TimeoutError:
-        return "命令执行超时（30秒）"
+        if proc is not None:
+            await _terminate_proc_group(proc)
+        return f"命令执行超时（{int(SHELL_TIMEOUT_S)}秒）"
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _terminate_proc_group(proc)
+        raise
     except Exception as e:
+        if proc is not None and proc.returncode is None:
+            await _terminate_proc_group(proc)
         return f"执行失败: {e}"

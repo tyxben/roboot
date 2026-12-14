@@ -31,18 +31,20 @@ def extract_spoken_text(text: str) -> str:
     lines = [
         l.strip()
         for l in clean.split("\n")
-        if l.strip() and not l.strip().startswith(("-", "*", "|", "#", "1.", "2.", "3."))
+        if l.strip()
+        and not l.strip().startswith(("-", "*", "|", "#"))
+        and not re.match(r"^\d+[.)]\s", l.strip())
     ]
     if not lines:
         return ""
 
     spoken_text = ""
     for line in lines:
-        if len(spoken_text) + len(line) > 300:
+        if spoken_text and len(spoken_text) + len(line) > 300:
             break
         spoken_text += line + " "
-        if line.endswith(("。", "！", "？", ".", "!", "?")):
-            continue
+        if len(spoken_text) >= 300:
+            break
 
     spoken_text = spoken_text.strip()
     if len(spoken_text) > 300:

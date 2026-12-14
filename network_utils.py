@@ -19,12 +19,11 @@ def get_local_ip_addresses() -> List[str]:
 
     # Method 1: Connect to external IP to find default route
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.1)
-        # Connect to Google DNS (doesn't actually send data)
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
-        s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.1)
+            # Connect to Google DNS (doesn't actually send data)
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
         if local_ip and local_ip not in ("127.0.0.1", "0.0.0.0"):
             addresses.append(local_ip)
     except Exception:

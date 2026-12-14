@@ -51,8 +51,13 @@ async def search_chat(query: str, limit: int = 10) -> str:
     query = (query or "").strip()
     if not query:
         return "搜索词不能为空"
+    coerced_limit = scheduler.coerce_int(limit, default=10)
+    if coerced_limit is None or coerced_limit <= 0:
+        coerced_limit = 10
     source, label = _scope()
-    rows = await chat_store.search_messages(query, limit, source=source, label=label)
+    rows = await chat_store.search_messages(
+        query, coerced_limit, source=source, label=label
+    )
     if not rows:
         return f"没有找到包含「{query}」的历史消息"
     lines = []

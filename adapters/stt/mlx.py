@@ -3,61 +3,96 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 import os
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_REPO = "mlx-community/whisper-large-v3-mlx"
+DEFAULT_MODEL_REPO = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_LANGUAGE = "zh"
+
+
+def _normalize_model_repo(model: str) -> str:
+    """Allow short HF repo names like 'whisper-large-v3-mlx' by prefixing
+    'mlx-community/' when no org namespace is present."""
+    model = model.strip()
+    if "/" not in model:
+        return f"mlx-community/{model}"
+    return model
 
 
 class MlxWhisperBackend:
     """Whisper ASR using Apple's MLX framework.
 
-    Arm64 macOS only in practice — the import is done lazily so importing
-    this module never crashes on Intel Macs or Linux.
+    Arm64 macOS only in practice — `mlx_whisper` (which initializes Metal via
+    `mlx.core`) is imported lazily on first `transcribe()`, never during
+    `__init__`. That prevents Objective-C `NSRangeException` / `SIGABRT` in
+    headless, sandboxed, CI, or Intel/Linux environments where Metal GPU
+    devices are unavailable.
     """
 
     def __init__(
         self,
         model: str | None = None,
         language: str | None = None,
+        fp16: bool | None = None,
     ) -> None:
-        self.model = (
+        raw_model = (
             model
             or os.environ.get("ROBOOT_WHISPER_MODEL")
             or DEFAULT_MODEL_REPO
         )
+        self.model = _normalize_model_repo(raw_model)
         self.language = (
             language
             or os.environ.get("ROBOOT_WHISPER_LANGUAGE")
             or DEFAULT_LANGUAGE
         )
+        if fp16 is None:
+            env_fp16 = os.environ.get("ROBOOT_WHISPER_FP16", "1").strip().lower()
+            self.fp16 = env_fp16 not in {"0", "false", "no", "off"}
+        else:
+            self.fp16 = bool(fp16)
 
+        self._mlx_whisper = None
         self._import_error: Exception | None = None
+        try:
+            self._spec_found = importlib.util.find_spec("mlx_whisper") is not None
+        except Exception as e:  # pragma: no cover - env-dependent
+            self._spec_found = False
+            self._import_error = e
+
+    def _ensure_module(self):
+        if self._mlx_whisper is not None:
+            return self._mlx_whisper
         try:
             import mlx_whisper  # type: ignore
 
             self._mlx_whisper = mlx_whisper
+            return mlx_whisper
         except Exception as e:  # pragma: no cover - env-dependent
-            self._mlx_whisper = None
             self._import_error = e
+            self._spec_found = False
+            raise RuntimeError(f"mlx-whisper not importable: {e}") from e
 
     def is_available(self) -> bool:
-        return self._mlx_whisper is not None
+        return self._mlx_whisper is not None or self._spec_found
 
     def unavailable_reason(self) -> str:
         if self._import_error is not None:
             return f"mlx-whisper not importable: {self._import_error}"
+        if not self._spec_found:
+            return "mlx-whisper is not installed"
         return ""
 
     def _transcribe_sync(self, path: str) -> str:
-        result = self._mlx_whisper.transcribe(  # type: ignore[union-attr]
+        mod = self._ensure_module()
+        result = mod.transcribe(
             path,
             path_or_hf_repo=self.model,
             language=self.language,
-            fp16=False,
+            fp16=self.fp16,
         )
         return (result.get("text") or "").strip()
 

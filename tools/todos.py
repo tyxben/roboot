@@ -16,6 +16,7 @@ origin guard so a Telegram user can't check off a console todo and vice-versa.
 import asyncio
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -27,6 +28,8 @@ from tools import scheduler
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).parent.parent / ".todos.db"
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 
 _INIT_SQL = """
 CREATE TABLE IF NOT EXISTS todos (
@@ -45,11 +48,18 @@ CREATE INDEX IF NOT EXISTS idx_todos_open ON todos(done, origin);
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, isolation_level=None)  # autocommit
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    db_path = Path(DB_PATH)
+    key = str(db_path.resolve())
+    existed = db_path.exists()
+    conn = sqlite3.connect(db_path, isolation_level=None)  # autocommit
     conn.execute("PRAGMA busy_timeout=5000")  # 3rd multi-process writer
-    conn.executescript(_INIT_SQL)
+    if (not existed) or (key not in _INITIALIZED_DBS):
+        with _INIT_LOCK:
+            if (not existed) or (key not in _INITIALIZED_DBS):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_INIT_SQL)
+                _INITIALIZED_DBS.add(key)
     return conn
 
 
@@ -70,7 +80,9 @@ def _add_sync(
         return int(cur.lastrowid)
 
 
-def _scope(origin: str | None, target: str | None) -> tuple[str, list]:
+def _scope(
+    origin: str | None, target: str | None, *, strict_null_target: bool = False
+) -> tuple[str, list]:
     """SQL fragment + args scoping a todo to (origin, target). target adds the
     per-user scope within a surface (Telegram) so one user can't touch another
     user's todos even though they share origin='telegram'."""
@@ -82,6 +94,8 @@ def _scope(origin: str | None, target: str | None) -> tuple[str, list]:
     if target is not None:
         parts.append("target=?")
         args.append(target)
+    elif strict_null_target:
+        parts.append("target IS NULL")
     return ("".join(" AND " + p for p in parts), args)
 
 
@@ -92,8 +106,10 @@ def _link_reminder_sync(todo_id: int, reminder_id: int) -> None:
         )
 
 
-def _list_open_sync(origin: str | None, target: str | None = None) -> list[dict]:
-    scope, args = _scope(origin, target)
+def _list_open_sync(
+    origin: str | None, target: str | None = None, *, strict_null_target: bool = False
+) -> list[dict]:
+    scope, args = _scope(origin, target, strict_null_target=strict_null_target)
     with closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT id, text, due_at FROM todos WHERE done=0" + scope
@@ -104,27 +120,42 @@ def _list_open_sync(origin: str | None, target: str | None = None) -> list[dict]
 
 
 def _close_sync(
-    todo_id: int, origin: str | None, target: str | None = None, *, delete: bool
+    todo_id: int,
+    origin: str | None,
+    target: str | None = None,
+    *,
+    delete: bool,
+    strict_null_target: bool = False,
 ) -> tuple[bool, int | None]:
-    """Complete (done=1) or delete an OPEN todo, scoped to (origin, target).
-    Returns (ok, linked_reminder_id) so the caller can cancel a pending
-    reminder."""
-    scope, args = _scope(origin, target)
+    """Atomically complete (done=1) or delete an OPEN todo, scoped to (origin, target).
+    Returns (ok, linked_reminder_id) so the caller can cancel a pending reminder."""
+    scope, args = _scope(origin, target, strict_null_target=strict_null_target)
     with closing(_connect()) as conn:
-        row = conn.execute(
-            "SELECT reminder_id FROM todos WHERE id=? AND done=0" + scope,
-            (todo_id, *args),
-        ).fetchone()
-        if row is None:
-            return False, None
-        reminder_id = row[0]
-        if delete:
-            conn.execute("DELETE FROM todos WHERE id=?", (todo_id,))
-        else:
-            conn.execute(
-                "UPDATE todos SET done=1, done_at=? WHERE id=?", (time.time(), todo_id)
-            )
-        return True, reminder_id
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT reminder_id FROM todos WHERE id=? AND done=0" + scope,
+                (todo_id, *args),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return False, None
+            reminder_id = row[0]
+            if delete:
+                cur = conn.execute(
+                    "DELETE FROM todos WHERE id=? AND done=0" + scope,
+                    (todo_id, *args),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE todos SET done=1, done_at=? WHERE id=? AND done=0" + scope,
+                    (time.time(), todo_id, *args),
+                )
+            conn.execute("COMMIT")
+            return cur.rowcount > 0, reminder_id
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +198,7 @@ async def add_todo(text: str, due_seconds: int = 0) -> str:
     # no due notification — never a reminder orphaned from a non-existent todo.
     tid = await asyncio.to_thread(_add_sync, text, due_at, origin, target, None)
     if due_at is not None:
+        reminder_id: int | None = None
         try:
             reminder_id = await asyncio.to_thread(
                 scheduler._add_sync, f"待办到期: {text}", due_at, 0.0, origin, target
@@ -174,6 +206,18 @@ async def add_todo(text: str, due_seconds: int = 0) -> str:
             await asyncio.to_thread(_link_reminder_sync, tid, reminder_id)
             scheduler._get_wake().set()
         except Exception as e:
+            if reminder_id is not None:
+                # Roll back orphaned reminder if linking to the todo row failed.
+                try:
+                    await asyncio.to_thread(
+                        scheduler._cancel_sync,
+                        reminder_id,
+                        origin,
+                        target,
+                        strict_null_target=(origin == "telegram" and target is None),
+                    )
+                except Exception:
+                    pass
             logger.warning("todo #%s: due reminder not set: %s", tid, e)
             return f"已记下待办 #{tid}：{text}（提醒未能设置）"
     return f"已记下待办 #{tid}：{text}{_fmt_due(due_at)}"
@@ -189,20 +233,35 @@ async def list_todos() -> str:
     """列出当前所有未完成的待办。"""
     origin = scheduler._current_origin()
     target = scheduler._current_target(origin)
-    rows = await asyncio.to_thread(_list_open_sync, origin if origin else None, target)
+    strict_null = origin == "telegram" and target is None
+    rows = await asyncio.to_thread(
+        _list_open_sync, origin, target, strict_null_target=strict_null
+    )
     if not rows:
         return "当前没有未完成的待办"
     lines = [f"#{r['id']} {r['text']}{_fmt_due(r['due_at'])}" for r in rows]
     return "未完成待办：\n" + "\n".join(lines)
 
 
-async def _cancel_linked_reminder(reminder_id, origin: str | None, target: str | None) -> None:
+async def _cancel_linked_reminder(
+    reminder_id,
+    origin: str | None,
+    target: str | None,
+    *,
+    strict_null_target: bool = False,
+) -> None:
     """Cancel a todo's linked reminder, scoped + best-effort (a failure here
     must not abort the todo close — log and move on)."""
     if reminder_id is None:
         return
     try:
-        await asyncio.to_thread(scheduler._cancel_sync, reminder_id, origin, target)
+        await asyncio.to_thread(
+            scheduler._cancel_sync,
+            reminder_id,
+            origin,
+            target,
+            strict_null_target=strict_null_target,
+        )
     except Exception as e:  # pragma: no cover
         logger.warning("failed to cancel reminder #%s for todo: %s", reminder_id, e)
 
@@ -220,12 +279,20 @@ async def complete_todo(todo_id: int) -> str:
         return "待办编号必须是整数"
     origin = scheduler._current_origin()
     target = scheduler._current_target(origin)
+    strict_null = origin == "telegram" and target is None
     ok, reminder_id = await asyncio.to_thread(
-        _close_sync, todo_id, origin if origin else None, target, delete=False
+        _close_sync,
+        todo_id,
+        origin,
+        target,
+        delete=False,
+        strict_null_target=strict_null,
     )
     if not ok:
         return f"未找到可完成的待办 #{todo_id}"
-    await _cancel_linked_reminder(reminder_id, origin if origin else None, target)
+    await _cancel_linked_reminder(
+        reminder_id, origin, target, strict_null_target=strict_null
+    )
     return f"已完成待办 #{todo_id} ✅"
 
 
@@ -242,10 +309,18 @@ async def cancel_todo(todo_id: int) -> str:
         return "待办编号必须是整数"
     origin = scheduler._current_origin()
     target = scheduler._current_target(origin)
+    strict_null = origin == "telegram" and target is None
     ok, reminder_id = await asyncio.to_thread(
-        _close_sync, todo_id, origin if origin else None, target, delete=True
+        _close_sync,
+        todo_id,
+        origin,
+        target,
+        delete=True,
+        strict_null_target=strict_null,
     )
     if not ok:
         return f"未找到待办 #{todo_id}"
-    await _cancel_linked_reminder(reminder_id, origin if origin else None, target)
+    await _cancel_linked_reminder(
+        reminder_id, origin, target, strict_null_target=strict_null
+    )
     return f"已删除待办 #{todo_id}"

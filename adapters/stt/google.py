@@ -97,7 +97,19 @@ class GoogleSTTBackend:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, stderr = await proc.communicate()
+            try:
+                _, stderr = await proc.communicate()
+            except BaseException:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+                raise
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"ffmpeg failed ({proc.returncode}): "

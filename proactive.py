@@ -23,15 +23,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import json
 import logging
+from pathlib import Path
 from typing import Any, AsyncContextManager, Awaitable, Callable
 
 import tool_guard
 
 logger = logging.getLogger(__name__)
 
-Send = Callable[[dict], Awaitable[None]]
+Send = Callable[[dict], Awaitable[Any]]
 InFlight = Callable[[], AsyncContextManager]
+
+# Persistent inbox for briefings generated when no surface is connected.
+INBOX_PATH = Path(__file__).parent / ".proactive_inbox.json"
+WALL_CLOCK_POLL_S = 30.0  # short poll so macOS sleep never causes multi-hour drift
 
 # tool_guard origin for the briefing turn. It's an AUTONOMOUS origin
 # (tool_guard._AUTONOMOUS_ORIGINS) — the gate forces the turn READ-ONLY, so an
@@ -62,6 +68,39 @@ def seconds_until_daily(hhmm: str, now: datetime.datetime | None = None) -> floa
     if target <= now:
         target += datetime.timedelta(days=1)
     return (target - now).total_seconds()
+
+
+def save_to_inbox(frame: dict) -> None:
+    """Append an undelivered proactive frame (capped to last 20) to disk so
+    the next console/mobile connection can replay missed briefings."""
+    try:
+        items: list[dict] = []
+        if INBOX_PATH.exists():
+            raw = json.loads(INBOX_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                items = raw
+        entry = dict(frame)
+        entry.setdefault("saved_at", datetime.datetime.now().isoformat(timespec="seconds"))
+        items.append(entry)
+        items = items[-20:]
+        INBOX_PATH.write_text(
+            json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        logger.warning("proactive: failed to persist inbox item", exc_info=True)
+
+
+def drain_inbox() -> list[dict]:
+    """Pop and return all stored undelivered proactive frames."""
+    try:
+        if not INBOX_PATH.exists():
+            return []
+        raw = json.loads(INBOX_PATH.read_text(encoding="utf-8"))
+        INBOX_PATH.unlink(missing_ok=True)
+        return raw if isinstance(raw, list) else []
+    except Exception:
+        logger.warning("proactive: failed to drain inbox", exc_info=True)
+        return []
 
 
 async def run_briefing_once(
@@ -108,10 +147,14 @@ async def run_briefing_once(
 
     full_text = (full_text or "").strip()
     if full_text:
+        frame = {"type": "response", "content": full_text, "kind": "briefing"}
         try:
-            await push({"type": "response", "content": full_text, "kind": "briefing"})
+            reached = await push(frame)
+            if reached == 0:
+                await asyncio.to_thread(save_to_inbox, frame)
         except Exception:
             logger.warning("briefing push failed", exc_info=True)
+            await asyncio.to_thread(save_to_inbox, frame)
     return full_text
 
 
@@ -125,14 +168,32 @@ async def briefing_loop(
     origin: str = BRIEFING_ORIGIN,
     in_flight: InFlight | None = None,
 ) -> None:
-    """Daily loop: sleep until HH:MM, run the brief, repeat. Cancel to stop."""
+    """Daily loop: sleep in wall-clock-checked slices until HH:MM, run the
+    brief, repeat. Short slices ensure macOS lid-close sleep (which pauses
+    monotonic timers) never causes multi-hour drift. Cancel to stop."""
     while True:
         try:
             delay = seconds_until_daily(hhmm)
         except ValueError:
             logger.warning("briefing: invalid time %r; loop disabled", hhmm)
             return
-        await asyncio.sleep(delay)
+
+        # Sleep in WALL_CLOCK_POLL_S slices, re-evaluating wall-clock target
+        # after each slice so a laptop wake-up fires promptly if overdue.
+        prev_remaining = delay
+        while prev_remaining > WALL_CLOCK_POLL_S:
+            await asyncio.sleep(WALL_CLOCK_POLL_S)
+            next_remaining = seconds_until_daily(hhmm)
+            # If the remaining time jumped UP dramatically (e.g. from 20m to
+            # 23h50m across a laptop sleep), we crossed the target while asleep!
+            if next_remaining > prev_remaining + 3600:
+                prev_remaining = 0.0
+                break
+            prev_remaining = next_remaining
+
+        if prev_remaining > 0:
+            await asyncio.sleep(prev_remaining)
+
         logger.info("briefing: firing daily brief")
         await run_briefing_once(
             runtime,

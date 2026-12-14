@@ -126,7 +126,19 @@ async def _mp3_to_ogg_opus(mp3: bytes) -> bytes:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate(mp3)
+    try:
+        stdout, stderr = await proc.communicate(mp3)
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        raise
     if proc.returncode != 0:
         raise RuntimeError(
             f"ffmpeg mp3→ogg failed ({proc.returncode}): {stderr.decode('utf-8', 'replace')[:200]}"

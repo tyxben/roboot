@@ -30,6 +30,7 @@ instant.
 import asyncio
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -42,6 +43,9 @@ logger = logging.getLogger(__name__)
 DB_PATH = Path(__file__).parent.parent / ".reminders.db"
 POLL_INTERVAL = 20.0  # seconds; cross-process latency ceiling
 MAX_DELAY_SECONDS = 365 * 86400  # 1 year — guard against fat-finger/overflow
+CLAIM_STALE_SECONDS = 120.0  # reclaim in-flight (fired=2) rows after crash/restart
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[str] = set()
 # When a due reminder reaches no surface, retry on a backoff instead of
 # consuming it — so "remind me in 1h" survives a closed tab and fires when a
 # console/phone reconnects. RETRY_BACKOFF pushes due_at forward each miss
@@ -61,7 +65,8 @@ CREATE TABLE IF NOT EXISTS reminders (
   target         TEXT,
   created_at     REAL NOT NULL,
   attempts       INTEGER NOT NULL DEFAULT 0,
-  fired          INTEGER NOT NULL DEFAULT 0
+  fired          INTEGER NOT NULL DEFAULT 0,
+  claimed_at     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_due
   ON reminders(fired, due_at);
@@ -69,15 +74,24 @@ CREATE INDEX IF NOT EXISTS idx_reminders_due
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, isolation_level=None)  # autocommit
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    # .reminders.db is written by two processes (daemon + Telegram
-    # dispatchers, plus tool calls). WAL still serializes writers; without a
-    # busy_timeout the loser of a write race fails instantly with "database
-    # is locked" and surfaces as a tool error. Wait for the lock instead.
+    db_path = Path(DB_PATH)
+    key = str(db_path.resolve())
+    existed = db_path.exists()
+    conn = sqlite3.connect(db_path, isolation_level=None)  # autocommit
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(_INIT_SQL)
+    if (not existed) or (key not in _INITIALIZED_DBS):
+        with _INIT_LOCK:
+            if (not existed) or (key not in _INITIALIZED_DBS):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript(_INIT_SQL)
+                # Lightweight migration for existing DBs predating `claimed_at`.
+                cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(reminders)").fetchall()
+                }
+                if "claimed_at" not in cols:
+                    conn.execute("ALTER TABLE reminders ADD COLUMN claimed_at REAL")
+                _INITIALIZED_DBS.add(key)
     return conn
 
 
@@ -102,11 +116,13 @@ def _add_sync(
 
 
 def _list_pending_sync(
-    origins: list[str] | None, target: str | None = None
+    origins: list[str] | None, target: str | None = None, *, strict_null_target: bool = False
 ) -> list[dict]:
     where = ["fired=0"]
     args: list = []
-    if origins:
+    if origins is not None:
+        if not origins:
+            return []
         where.append(f"origin IN ({','.join('?' for _ in origins)})")
         args.extend(origins)
     if target is not None:
@@ -114,6 +130,8 @@ def _list_pending_sync(
         # another's reminders even though they share origin='telegram'.
         where.append("target=?")
         args.append(target)
+    elif strict_null_target:
+        where.append("target IS NULL")
     with closing(_connect()) as conn:
         rows = conn.execute(
             "SELECT id, text, due_at, repeat_seconds, origin, target FROM reminders"
@@ -134,7 +152,11 @@ def _list_pending_sync(
 
 
 def _cancel_sync(
-    reminder_id: int, origin: str | None, target: str | None = None
+    reminder_id: int,
+    origin: str | None,
+    target: str | None = None,
+    *,
+    strict_null_target: bool = False,
 ) -> bool:
     """Cancel a pending reminder, scoped to (origin, target) so a Telegram user
     can't cancel a console reminder — nor ANOTHER Telegram user's — by guessing
@@ -147,6 +169,8 @@ def _cancel_sync(
     if target is not None:
         where.append("target=?")
         args.append(target)
+    elif strict_null_target:
+        where.append("target IS NULL")
     with closing(_connect()) as conn:
         cur = conn.execute(
             "DELETE FROM reminders WHERE " + " AND ".join(where), tuple(args)
@@ -156,12 +180,18 @@ def _cancel_sync(
 
 def _claim_due_sync(origins: list[str], now: float) -> list[dict]:
     """Atomically claim due, unfired reminders for the given origins by setting
-    fired=1 (so a second dispatcher won't also take them). The row is NOT
-    consumed/rescheduled here — that's decided in _finalize_sync AFTER delivery
-    is attempted, so a reminder that reached no surface isn't silently lost."""
+    fired=2 + claimed_at=now (in-flight). Stale fired=2 claims older than
+    CLAIM_STALE_SECONDS are automatically reclaimed so a crash or self_upgrade
+    re-exec mid-delivery never permanently loses a reminder."""
     claimed: list[dict] = []
     with closing(_connect()) as conn:
         qs = ",".join("?" for _ in origins)
+        # Reclaim any orphaned in-flight claims from a prior crash/restart.
+        conn.execute(
+            f"UPDATE reminders SET fired=0, claimed_at=NULL"
+            f" WHERE fired=2 AND claimed_at IS NOT NULL AND claimed_at<=? AND origin IN ({qs})",
+            (now - CLAIM_STALE_SECONDS, *origins),
+        )
         candidates = conn.execute(
             f"SELECT id, text, due_at, repeat_seconds, origin, target, attempts"
             f" FROM reminders WHERE fired=0 AND due_at<=? AND origin IN ({qs})",
@@ -170,7 +200,8 @@ def _claim_due_sync(origins: list[str], now: float) -> list[dict]:
         for r in candidates:
             rid, text, due_at, repeat, origin, target, attempts = r
             cur = conn.execute(
-                "UPDATE reminders SET fired=1 WHERE id=? AND fired=0", (rid,)
+                "UPDATE reminders SET fired=2, claimed_at=? WHERE id=? AND fired=0",
+                (now, rid),
             )
             if cur.rowcount != 1:
                 continue  # someone else claimed it
@@ -196,16 +227,7 @@ def _finalize_sync(
     now: float,
     attempts: int = 0,
 ) -> None:
-    """Decide a claimed reminder's fate AFTER delivery was attempted.
-
-    delivered: reschedule (recurring) or consume (one-shot, already fired=1).
-    not delivered, retries left: un-fire and push due_at forward by
-      RETRY_BACKOFF so the next poll retries WITHOUT hot-looping (the
-      dispatcher sleeps until the new due_at) — survives a closed tab.
-    not delivered, retries exhausted: give up (recurring → skip to next slot,
-      reset attempts; one-shot → leave consumed) so a permanently-dead
-      surface doesn't churn forever.
-    """
+    """Decide a claimed reminder's fate AFTER delivery was attempted."""
     def _next_slot() -> float:
         nxt = due_at + repeat
         while nxt <= now:
@@ -217,14 +239,18 @@ def _finalize_sync(
         if delivered:
             if recurring:
                 conn.execute(
-                    "UPDATE reminders SET fired=0, due_at=?, attempts=0 WHERE id=?",
+                    "UPDATE reminders SET fired=0, due_at=?, attempts=0, claimed_at=NULL WHERE id=?",
                     (_next_slot(), rid),
                 )
-            # one-shot: leave fired=1 (consumed)
+            else:
+                conn.execute(
+                    "UPDATE reminders SET fired=1, claimed_at=NULL WHERE id=?",
+                    (rid,),
+                )
         elif attempts + 1 < MAX_RETRIES:
             # retry later — back off so we don't spin on an overdue row
             conn.execute(
-                "UPDATE reminders SET fired=0, due_at=?, attempts=? WHERE id=?",
+                "UPDATE reminders SET fired=0, due_at=?, attempts=?, claimed_at=NULL WHERE id=?",
                 (now + RETRY_BACKOFF, attempts + 1, rid),
             )
         else:
@@ -232,10 +258,14 @@ def _finalize_sync(
                            rid, attempts + 1)
             if recurring:
                 conn.execute(
-                    "UPDATE reminders SET fired=0, due_at=?, attempts=0 WHERE id=?",
+                    "UPDATE reminders SET fired=0, due_at=?, attempts=0, claimed_at=NULL WHERE id=?",
                     (_next_slot(), rid),
                 )
-            # one-shot: leave fired=1 (dropped)
+            else:
+                conn.execute(
+                    "UPDATE reminders SET fired=1, claimed_at=NULL WHERE id=?",
+                    (rid,),
+                )
 
 
 def _next_due_at_sync(origins: list[str]) -> float | None:
@@ -292,17 +322,18 @@ async def _dispatcher_loop(
                 timeout = POLL_INTERVAL
             else:
                 timeout = max(0.0, min(POLL_INTERVAL, nxt - time.time()))
-            # Wait until the next due time, or until a freshly-added reminder
-            # sets the wake event — whichever is first. Polled in short slices
-            # rather than asyncio.wait_for(event.wait()): plain asyncio.sleep
-            # cancels cleanly, while wait_for around an Event has cancellation
-            # edge-cases that can leave the task un-finalized.
-            deadline = time.time() + timeout
-            while not wake.is_set():
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(min(0.25, remaining))
+            # Event-driven wait with clean cancellation (eliminates 4 Hz busy-polling).
+            if timeout > 0 and not wake.is_set():
+                waiter = asyncio.create_task(wake.wait())
+                try:
+                    await asyncio.wait({waiter}, timeout=timeout)
+                finally:
+                    if not waiter.done():
+                        waiter.cancel()
+                        try:
+                            await waiter
+                        except asyncio.CancelledError:
+                            pass
             wake.clear()
         except asyncio.CancelledError:
             raise
@@ -441,10 +472,14 @@ async def list_reminders() -> str:
     """列出当前所有未触发的提醒。"""
     origin = _current_origin()
     # A surface only sees its own reminders, and within Telegram only the
-    # triggering user's (target), matching how they're delivered.
-    origins = [origin] if origin else None
+    # triggering user's (target), matching how they're delivered. Never drop
+    # origin filtering when origin == "" (fail closed to origin="").
+    origins = [origin]
     target = _current_target(origin)
-    rows = await asyncio.to_thread(_list_pending_sync, origins, target)
+    strict_null = origin == "telegram" and target is None
+    rows = await asyncio.to_thread(
+        _list_pending_sync, origins, target, strict_null_target=strict_null
+    )
     if not rows:
         return "当前没有待触发的提醒"
     lines = []
@@ -467,7 +502,8 @@ async def cancel_reminder(reminder_id: int) -> str:
         return "提醒编号必须是整数"
     origin = _current_origin()
     target = _current_target(origin)
+    strict_null = origin == "telegram" and target is None
     ok = await asyncio.to_thread(
-        _cancel_sync, reminder_id, origin if origin else None, target
+        _cancel_sync, reminder_id, origin, target, strict_null_target=strict_null
     )
     return f"已取消提醒 #{reminder_id}" if ok else f"未找到可取消的提醒 #{reminder_id}"

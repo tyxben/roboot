@@ -41,13 +41,12 @@ voice:
     #                  "STT disabled" when a voice message arrives.
     backend: "mlx_whisper"
     # mlx_whisper only. Trade accuracy for RAM/disk:
-    #   whisper-large-v3-mlx  ~3 GB   ~96% zh  (default, best accuracy)
-    #   whisper-medium-mlx    ~1.5 GB ~93% zh
-    #   whisper-small-mlx     ~500 MB ~88% zh
-    #   whisper-base-mlx      ~150 MB
-    #   whisper-tiny-mlx      ~75 MB
+    #   mlx-community/whisper-large-v3-turbo ~1.6 GB (default, fast + high accuracy)
+    #   mlx-community/whisper-large-v3-mlx   ~3 GB   ~96% zh
+    #   mlx-community/whisper-medium-mlx     ~1.5 GB ~93% zh
+    #   mlx-community/whisper-small-mlx      ~500 MB ~88% zh
     # Override ad-hoc with env var ROBOOT_WHISPER_MODEL.
-    model: "whisper-large-v3-mlx"
+    model: "mlx-community/whisper-large-v3-turbo"
     # Transcription language hint. Override ad-hoc with ROBOOT_WHISPER_LANGUAGE.
     language: "zh"
 
@@ -113,10 +112,12 @@ remote_access:
 #   # messageinfra service running (default MESSAGEINFRA_URL=http://localhost:9990).
 #   - name: messageinfra
 #     transport: stdio
-#     command: /Users/ty/anaconda3/bin/python
+#     command: python3
 #     args: ["-m", "messageinfra.mcp_server"]
 #     env:
 #       MESSAGEINFRA_URL: "http://localhost:9990"
+#     # Optional: explicitly allowlist trusted read-only tools for this server.
+#     # read_only_tools: ["get_briefing", "search_digest"]
 #
 #   # Gmail / Calendar etc. via an npx MCP server (needs Node + a one-time OAuth
 #   # first-run in the spawned server). Example shape only:

@@ -242,12 +242,16 @@ class TurnCounter:
     which is fine because distillation is best-effort.
     """
 
-    def __init__(self, every_k: int = DISTILL_EVERY_K):
+    def __init__(self, every_k: int = DISTILL_EVERY_K, max_keys: int = 1024):
         self.every_k = every_k
+        self._max_keys = max_keys
         self._counts: dict[Any, int] = {}
 
     def bump(self, key: Any) -> int:
         """Increment and return the new count for `key`."""
+        if key not in self._counts and len(self._counts) >= self._max_keys:
+            oldest = next(iter(self._counts))
+            self._counts.pop(oldest, None)
         self._counts[key] = self._counts.get(key, 0) + 1
         return self._counts[key]
 
@@ -266,6 +270,17 @@ class TurnCounter:
 # key namespace (e.g. client_id, telegram user_id, history_session_id) to
 # avoid collisions.
 turn_counter = TurnCounter()
+
+
+# Retain background distillation tasks so Python 3.11+ GC cannot cancel them mid-flight.
+_bg_distill_tasks: set[asyncio.Task] = set()
+
+
+def _is_nothing_sentinel(reply: str) -> bool:
+    """True iff the model replied with the NOTHING sentinel (not merely a
+    sentence that happens to contain the English word 'nothing')."""
+    cleaned = re.sub(r"[\s.。!！`'\"]+", "", reply or "").upper()
+    return cleaned == DISTILL_NOTHING_SENTINEL
 
 
 _DISTILL_PROMPT = (
@@ -341,7 +356,8 @@ async def distill_and_record(
         remember_user_fn = remember_user_fn_impl
 
     try:
-        messages = await chat_store.list_messages(history_session_id, limit=k)
+        # k turns = up to 2*k messages (user + assistant).
+        messages = await chat_store.list_messages(history_session_id, limit=k * 2)
     except Exception as e:
         logger.warning("distill: fetch messages failed: %s", e)
         return None
@@ -368,7 +384,7 @@ async def distill_and_record(
     if (
         not reply
         or len(reply) < DISTILL_MIN_LEN
-        or DISTILL_NOTHING_SENTINEL in reply.upper()
+        or _is_nothing_sentinel(reply)
     ):
         logger.info("distill: no new user knowledge this window")
         return None
@@ -435,7 +451,8 @@ async def distill_self_feedback(
         append_fn = append_fn_impl
 
     try:
-        messages = await chat_store.list_messages(history_session_id, limit=k)
+        # k turns = up to 2*k messages (user + assistant).
+        messages = await chat_store.list_messages(history_session_id, limit=k * 2)
     except Exception as e:
         logger.warning("self-feedback: fetch messages failed: %s", e)
         return None
@@ -461,13 +478,13 @@ async def distill_self_feedback(
     if (
         not reply
         or len(reply) < DISTILL_MIN_LEN
-        or DISTILL_NOTHING_SENTINEL in reply.upper()
+        or _is_nothing_sentinel(reply)
     ):
         logger.info("self-feedback: nothing substantive this window")
         return None
 
     try:
-        append_fn(reply)
+        await asyncio.to_thread(append_fn, reply)
     except Exception as e:
         logger.warning("self-feedback: append failed: %s", e)
         return None
@@ -479,17 +496,17 @@ async def distill_self_feedback(
 async def _run_both_distillations(
     history_session_id: str, *, runtime: Any, k: int
 ) -> None:
-    """Fire user-knowledge and self-feedback distillations concurrently.
-
-    Best-effort: each coroutine already swallows its own exceptions, but we
-    wrap with `return_exceptions=True` defensively so a surprise bubble-up
-    from one never aborts the other.
-    """
-    await asyncio.gather(
-        distill_and_record(history_session_id, runtime=runtime, k=k),
-        distill_self_feedback(history_session_id, runtime=runtime, k=k),
-        return_exceptions=True,
-    )
+    """Run user-knowledge and self-feedback distillations sequentially so both
+    writes to soul.md never race and overwrite each other. Each is isolated so
+    one failing never prevents the other."""
+    try:
+        await distill_and_record(history_session_id, runtime=runtime, k=k)
+    except Exception:
+        logger.warning("distill_and_record raised unexpectedly", exc_info=True)
+    try:
+        await distill_self_feedback(history_session_id, runtime=runtime, k=k)
+    except Exception:
+        logger.warning("distill_self_feedback raised unexpectedly", exc_info=True)
 
 
 def record_turn_and_maybe_distill(
@@ -512,19 +529,21 @@ def record_turn_and_maybe_distill(
     if not history_session_id:
         return None
     c = counter or turn_counter
-    if every_k is not None:
-        c.every_k = every_k
+    threshold = every_k if every_k is not None else c.every_k
     count = c.bump(history_session_id)
-    if count < c.every_k:
+    if count < threshold:
         return None
     # Reset before scheduling so two back-to-back turns don't stack.
     c.reset(history_session_id)
     try:
-        return asyncio.create_task(
+        task = asyncio.create_task(
             _run_both_distillations(
-                history_session_id, runtime=runtime, k=c.every_k
+                history_session_id, runtime=runtime, k=threshold
             )
         )
+        _bg_distill_tasks.add(task)
+        task.add_done_callback(_bg_distill_tasks.discard)
+        return task
     except RuntimeError:
         # No running event loop — happens in edge cases (shutdown, tests).
         return None
