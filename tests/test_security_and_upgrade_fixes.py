@@ -130,13 +130,15 @@ async def test_iterm_create_session_quotes_directory_and_prompt(monkeypatch):
 
 
 def test_face_db_prevents_path_traversal_and_glob_delete(tmp_path, monkeypatch):
-    import numpy as np
-
     monkeypatch.setattr(face_db, "DB_DIR", tmp_path)
     monkeypatch.setattr(face_db, "DB_FILE", tmp_path / "faces.json")
     monkeypatch.setattr(face_db, "PHOTO_DIR", tmp_path / "photos")
 
-    enc = np.zeros(4, dtype=float)
+    class _FakeEncoding:
+        def tolist(self):
+            return [0.0, 0.0, 0.0, 0.0]
+
+    enc = _FakeEncoding()
     face_db.enroll("../escape", enc, photo_bytes=b"jpegdata")
     face_db.enroll("bob", enc, photo_bytes=b"bobdata")
     face_db.enroll("bob_jr", enc, photo_bytes=b"jrdata")
